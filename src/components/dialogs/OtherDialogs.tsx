@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ExternalLink, FileUp, Loader2, RefreshCw, Trash2 } from "lucide-react";
-import type { Builder } from "../../hooks/useBuilder";
+import { FileError, type Builder } from "../../hooks/useBuilder";
 import type { DisplayOptions } from "../../hooks/useOptions";
-import { ApiError } from "../../lib/modrinth";
-import { PLACEMENT_TEXT, kindOf, placement } from "../../lib/sides";
-import type { SideOverride } from "../../lib/state";
+import { PLACEMENT_TEXT, kindOf } from "../../lib/sides";
+import type { BuilderState, SideOverride } from "../../lib/state";
+import { plural } from "../../lib/text";
 import { Badge, Button, Dialog, Segmented, TextArea, Toggle } from "../ui/core";
 import { ModIcon, Slot } from "../ui/slot";
 import { modStatusText } from "../layout/InventoryPanel";
@@ -17,7 +17,7 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
   onRemove: (id: string, title: string) => void;
 }) {
   const mod = builder.state.mods.find((m) => m.projectId === modId) ?? null;
-  const auto = mod ? kindOf(placement(mod.clientSide, mod.serverSide)) : "server";
+  const auto = mod ? kindOf({ ...mod, id: mod.projectId, sideOverride: null }) : "server";
   return (
     <Dialog
       open={!!mod}
@@ -65,7 +65,7 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
           <div>
             <p id="placement-label" className="font-semibold">Where it is installed</p>
             <p className="mb-2 text-sm text-muted">
-              Modrinth says: {PLACEMENT_TEXT[auto].long} Mod pages are sometimes wrong; change it if you know better.
+              {auto === "recommended" ? "" : "Modrinth says: "}{PLACEMENT_TEXT[auto].long} {auto === "recommended" ? "Change it if you want it somewhere else." : "Mod pages are sometimes wrong; change it if you know better."}
             </p>
             <Segmented<SideOverride | "auto">
               labelledBy="placement-label"
@@ -73,13 +73,13 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
               value={mod.sideOverride ?? "auto"}
               onChange={(v) => builder.actions.setSideOverride(mod.projectId, v === "auto" ? null : v)}
               options={[
-                { value: "auto", label: "As Modrinth says" },
+                { value: "auto", label: auto === "recommended" ? "Recommended" : "As Modrinth says" },
                 { value: "both", label: "Server + players" },
                 { value: "server", label: "Server only" },
                 { value: "client", label: "Players only" },
               ]}
             />
-            <div className="mt-2"><PlacementBadge kind={kindOf(placement(mod.clientSide, mod.serverSide, mod.sideOverride))} /></div>
+            <div className="mt-2"><PlacementBadge kind={kindOf({ ...mod, id: mod.projectId })} /></div>
           </div>
 
           {mod.requiredDeps.length > 0 && (
@@ -110,27 +110,37 @@ export function ImportDialog({ open, onClose, builder }: { open: boolean; onClos
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [warnings, setWarnings] = useState<string[] | null>(null);
+  const [result, setResult] = useState<(Omit<Awaited<ReturnType<Builder["actions"]["readFile"]>>, "apply"> & { undo: () => void }) | null>(null);
+  // Closing the dialog while the mods are looked up cancels the import.
+  const run = useRef(0);
+  const summary = useRef<HTMLDivElement>(null);
+  // The form is gone, and with it the place of the keyboard; the result is what to read next.
+  useEffect(() => {
+    if (result) summary.current?.focus();
+  }, [result]);
 
   const close = () => {
+    run.current++;
     setText("");
+    setBusy(false);
     setError(null);
-    setWarnings(null);
+    setResult(null);
     onClose();
   };
-  const run = async () => {
+  const start = async () => {
+    const id = ++run.current;
     setBusy(true);
     setError(null);
     try {
-      const w = await builder.actions.importFile(text);
-      if (w.length) setWarnings(w);
-      else close();
+      const { apply, ...summary } = await builder.actions.readFile(text);
+      if (id === run.current) setResult({ ...summary, undo: apply() });
     } catch (e) {
-      setError(e instanceof ApiError || e instanceof TypeError
-        ? "Could not reach Modrinth to look up the mods. Try again in a moment."
-        : `This does not look like a Docker Compose file: ${(e as Error).message}`);
+      if (id !== run.current) return;
+      setError(e instanceof FileError
+        ? `This does not look like a Docker Compose file: ${e.message}`
+        : "Could not reach Modrinth to look up the mods. Nothing was changed. Try again in a moment.");
     } finally {
-      setBusy(false);
+      if (id === run.current) setBusy(false);
     }
   };
 
@@ -138,25 +148,37 @@ export function ImportDialog({ open, onClose, builder }: { open: boolean; onClos
     <Dialog
       open={open}
       onClose={close}
-      title="Import a compose file"
-      description="Settings and mods from an itzg/minecraft-server compose file. It replaces your current setup."
+      title={!result ? "Import a compose file" : result.server ? "Your server is imported" : "Settings imported"}
+      description={result ? undefined : "For servers made with itzg/minecraft-server. Your file is kept as it is; only what you change here changes in it. It replaces the setup on this page."}
       footer={
-        warnings ? (
-          <Button variant="primary" onClick={close}>Continue</Button>
+        result ? (
+          <>
+            <Button variant="ghost" onClick={() => (result.undo(), close())}>Undo import</Button>
+            <Button variant="primary" onClick={close}>Continue</Button>
+          </>
         ) : (
           <>
             <Button variant="ghost" onClick={close}>Cancel</Button>
-            <Button variant="primary" onClick={run} disabled={!text.trim() || busy}>
+            <Button variant="primary" onClick={start} disabled={!text.trim() || busy}>
               {busy && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />} Import
             </Button>
           </>
         )
       }
     >
-      {warnings ? (
-        <div>
-          <p className="font-semibold">Imported, with notes:</p>
-          <ul className="mt-2 list-inside list-disc text-sm text-muted">{warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+      {result ? (
+        <div ref={summary} tabIndex={-1} role="group" aria-labelledby="import-summary" className="flex flex-col gap-4 focus:outline-none">
+          <p id="import-summary">
+            Minecraft {result.mcVersion} with {result.mods ? plural(result.mods, "mod") : "no mods"}
+            {result.libraries > 0 && ` and ${plural(result.libraries, "library", "libraries")}`}.{result.server && " Nothing changes on your server until you replace its file."}
+          </p>
+          {result.warnings.length > 0 && (
+            <section aria-labelledby="import-notes" className="pixel bg-gold-soft p-4 text-sm">
+              <h3 id="import-notes" className="flex items-center gap-2 font-semibold text-gold"><AlertTriangle aria-hidden className="h-4 w-4" /> Worth a look</h3>
+              <ul className="mt-2 flex flex-col gap-2">{result.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+            </section>
+          )}
+          <p className="text-sm text-muted">Mods that only run in the players' game are not in a compose file. If your friends use any, add them again.</p>
         </div>
       ) : (
         <div className="flex flex-col gap-3">
@@ -176,6 +198,50 @@ export function ImportDialog({ open, onClose, builder }: { open: boolean; onClos
           <TextArea id="import-text" rows={10} value={text} onChange={(e) => setText(e.target.value)} className="font-mono text-[13px]" spellCheck={false} aria-describedby={error ? "import-error" : undefined} />
           {error && <p id="import-error" role="alert" className="text-sm font-semibold text-redstone">{error}</p>}
         </div>
+      )}
+    </Dialog>
+  );
+}
+
+/** "my-server: Minecraft 1.21.1, 12 mods" */
+const describe = (s: Partial<BuilderState>) => `Minecraft ${s.mcVersion || "version not chosen"}, ${s.mods?.length ? plural(s.mods.length, "mod") : "no mods"}`;
+
+/** A share link never replaces a setup by itself. */
+export function SharedDialog({ builder, onOpened }: { builder: Builder; onOpened: (undo: () => void) => void }) {
+  const { shared, state, actions } = builder;
+  const setup = shared?.kind === "ask" ? shared.setup : null;
+  return (
+    <Dialog
+      open={!!setup || shared?.kind === "damaged"}
+      onClose={actions.dismissShared}
+      size="sm"
+      title={setup ? "Open the shared setup?" : "This link does not work"}
+      footer={
+        setup ? (
+          <>
+            <Button variant="ghost" onClick={actions.dismissShared}>Keep mine</Button>
+            <Button variant="primary" onClick={() => onOpened(actions.openShared(setup))}>Open it</Button>
+          </>
+        ) : (
+          <Button variant="primary" onClick={actions.dismissShared}>Close</Button>
+        )
+      }
+    >
+      {setup ? (
+        <>
+          <p>It replaces the setup saved in this browser.</p>
+          <dl className="mt-4 flex flex-col gap-3">
+            {[{ label: "In the link", s: setup }, { label: "Yours, to be replaced", s: state }].map(({ label, s }) => (
+              <div key={label} className="pixel bg-slot px-3 py-2">
+                <dt className="text-sm text-muted">{label}</dt>
+                <dd className="font-semibold break-words">{s.serverName || "Unnamed server"}</dd>
+                <dd className="text-sm">{describe(s)}</dd>
+              </div>
+            ))}
+          </dl>
+        </>
+      ) : (
+        <p>It is damaged or incomplete; chat apps sometimes cut long links. Ask for it again. Your own setup was not changed.</p>
       )}
     </Dialog>
   );

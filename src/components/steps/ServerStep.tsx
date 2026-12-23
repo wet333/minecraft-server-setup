@@ -1,21 +1,39 @@
 import { useState, type ReactNode } from "react";
-import { ChevronDown, Dices, ImageOff, Lightbulb, Signal } from "lucide-react";
+import { AlertTriangle, ChevronDown, Dices, ImageOff, Lightbulb, Signal } from "lucide-react";
 import { nameError, portError, type Builder } from "../../hooks/useBuilder";
+import { FOLDER, backupsPlace, dataSource } from "../../lib/compose";
 import { BACKUP_INTERVALS } from "../../lib/content";
+import { PLATFORMS } from "../../lib/guide";
+import { ADVANCED, RULES, advancedSummary, changedSettings, hostAdvice, rulesSummary } from "../../lib/settings";
 import type { Difficulty, GameMode, LevelType } from "../../lib/state";
-import { Button, Field, NumberField, Segmented, Select, TextArea, TextInput, Toggle, cx, describedBy } from "../ui/core";
+import { Badge, Button, Field, NumberField, Segmented, Select, TextArea, TextInput, Toggle, buttonClass, cx, describedBy, focusField } from "../ui/core";
 import { StepHeader } from "./VersionStep";
 
-function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
-  const id = `section-${title.toLowerCase().replace(/\W+/g, "-")}`;
+/**
+ * Settings that already have a good value: one line that says which, open on request. The fields stay
+ * in the page while it is closed, so a link to one of them can open the row and focus it.
+ */
+function SettingsRow({ title, summary, changed, problem, children }: { title: string; summary: string; changed: number; problem?: boolean; children: ReactNode }) {
+  // Only how it starts; after that it is the browser's own.
+  const [startsOpen] = useState(!!problem);
   return (
-    <section aria-labelledby={id} className="pixel card p-4 sm:p-6">
-      <h2 id={id} className="text-lg font-semibold">{title}</h2>
-      {description && <p className="mt-0.5 text-sm text-muted">{description}</p>}
-      <div className="mt-5 flex flex-col gap-6">{children}</div>
-    </section>
+    <details open={startsOpen} className="group pixel card">
+      <summary className="flex cursor-pointer list-none items-center gap-3 px-4 py-4 sm:px-6">
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span role="heading" aria-level={2} className="text-lg font-semibold">{title}</span>
+            {problem ? <Badge tone="redstone">1 to fix</Badge> : changed > 0 && <Badge>{changed} changed</Badge>}
+          </span>
+          <span className="mt-0.5 block text-sm text-muted">{summary}</span>
+        </span>
+        <ChevronDown aria-hidden className="h-5 w-5 shrink-0 text-faint transition-transform group-open:rotate-180" />
+      </summary>
+      <div className="grid gap-x-10 gap-y-6 border-t-2 border-line px-4 py-5 sm:px-6 @4xl:grid-cols-2">{children}</div>
+    </details>
   );
 }
+
+const Column = ({ children }: { children: ReactNode }) => <div className="flex min-w-0 flex-col gap-6">{children}</div>;
 
 /** How the server looks in the game's multiplayer list. */
 function ServerListPreview({ name, motd, icon, players }: { name: string; motd: string; icon: string; players: number }) {
@@ -40,222 +58,269 @@ export function ServerStep({ builder }: { builder: Builder }) {
   const { state, actions, memoryAdvice } = builder;
   const s = state.server;
   const set = actions.patchServer;
+  const mount = dataSource(state);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
-  const [advanced, setAdvanced] = useState(false);
   const touch = (field: string) => setTouched((t) => ({ ...t, [field]: true }));
   const nameErr = touched.name ? nameError(state.serverName) : null;
-  const portErr = touched.port ? portError(s.port) : null;
+  const portErr = portError(s.port);
+  const oldFile = !!state.carried?.server.backups;
+  const every = BACKUP_INTERVALS.find((b) => b.value === s.backupInterval)?.label ?? `Every ${s.backupInterval}`;
+  /** A world in a folder where that goes wrong. A server that exists already has its world there, and moving it is another matter. */
+  const badFolder = !state.deployed && mount === FOLDER && (state.host === "windows" || state.host === "nas") ? state.host : null;
 
   return (
     <div>
       <StepHeader id="server" />
       {/* Two columns once the content area (not the window) is wide enough; one column with the side panel open. */}
-      <div className="grid max-w-[760px] gap-5 @4xl:max-w-none @4xl:grid-cols-2">
-        <Section title="Identity" description="How the server shows up for you and your friends.">
-          <Field id="server-name" label="Server name" envKey="name" error={nameErr} hint="Also names the folder and the Docker project.">
-            <TextInput
-              id="server-name"
-              value={state.serverName}
-              onChange={(e) => actions.setServerName(e.target.value)}
-              onBlur={() => touch("name")}
-              aria-invalid={!!nameErr}
-              aria-describedby={describedBy("server-name", { hint: true, error: nameErr })}
-            />
-          </Field>
-          <Field id="motd" label="Message of the day" envKey="MOTD" hint="Shown under the name in the multiplayer list.">
-            <TextInput id="motd" value={s.motd} maxLength={120} onChange={(e) => set({ motd: e.target.value })} aria-describedby="motd-hint" />
-          </Field>
-          <Field id="icon" label="Server icon URL" optional envKey="ICON" hint="A direct link to a square PNG or JPG, downloaded once and resized to 64×64. Avoid wiki images (Fandom) and Discord links: those sites block the download and the server won't start.">
-            <TextInput id="icon" type="url" placeholder="https://…/icon.png" value={s.iconUrl} onChange={(e) => set({ iconUrl: e.target.value })} aria-describedby="icon-hint" />
-          </Field>
-          <ServerListPreview name={state.serverName} motd={s.motd} icon={s.iconUrl} players={s.maxPlayers} />
-        </Section>
+      <div className="flex max-w-[760px] flex-col gap-4 @4xl:max-w-none">
+        <section aria-labelledby="essentials" className="pixel card p-4 sm:p-6">
+          <h2 id="essentials" className="text-lg font-semibold">Essentials</h2>
+          <div className="mt-5 grid gap-x-10 gap-y-6 @4xl:grid-cols-2">
+            <Column>
+              <Field id="server-name" label="Server name" envKey="name" error={nameErr} hint="Also names the folder and the Docker project.">
+                <TextInput
+                  id="server-name"
+                  value={state.serverName}
+                  onChange={(e) => actions.setServerName(e.target.value)}
+                  onBlur={() => touch("name")}
+                  aria-invalid={!!nameErr}
+                  aria-describedby={describedBy("server-name", { hint: true, error: nameErr })}
+                />
+              </Field>
+              <Field id="ops" label="Your Minecraft username" optional envKey="OPS" hint="Makes you admin, with commands like /gamemode, and always lets you in. For more admins, separate the names with commas.">
+                <TextInput id="ops" placeholder="Steve" autoComplete="off" spellCheck={false} value={s.ops} onChange={(e) => set({ ops: e.target.value })} aria-describedby="ops-hint" />
+              </Field>
+              <Field id="access" label="Who can join" envKey="ENABLE_WHITELIST" hint={s.whitelistEnabled ? "Best when the server can be reached from the internet." : "Fine at home. On the internet, strangers can find it too."}>
+                <Segmented
+                  labelledBy="access-label"
+                  describedBy="access-hint"
+                  value={s.whitelistEnabled ? "list" : "anyone"}
+                  onChange={(v) => set({ whitelistEnabled: v === "list" })}
+                  options={[
+                    { value: "anyone", label: "Anyone with the address" },
+                    { value: "list", label: "Only listed players" },
+                  ]}
+                />
+              </Field>
+              {s.whitelistEnabled && (
+                <Field id="whitelist" label="Allowed players" envKey="WHITELIST" hint={`Java usernames, separated by commas or new lines.${s.ops.trim() ? " Admins are always allowed." : ""}`}>
+                  <TextArea id="whitelist" placeholder="Alex, Efe" spellCheck={false} value={s.whitelist} onChange={(e) => set({ whitelist: e.target.value })} aria-describedby="whitelist-hint" />
+                </Field>
+              )}
+            </Column>
 
-        <Section title="Gameplay">
-          <Field id="mode" label="Game mode" envKey="MODE">
-            <Segmented<GameMode>
-              labelledBy="mode-label"
-              value={s.mode}
-              onChange={(mode) => set({ mode })}
-              options={[
-                { value: "survival", label: "Survival" },
-                { value: "creative", label: "Creative" },
-                { value: "adventure", label: "Adventure" },
-                { value: "spectator", label: "Spectator" },
-              ]}
-            />
-          </Field>
-          <Field id="difficulty" label="Difficulty" envKey="DIFFICULTY">
-            <Segmented<Difficulty>
-              labelledBy="difficulty-label"
-              value={s.difficulty}
-              onChange={(difficulty) => set({ difficulty })}
-              options={[
-                { value: "peaceful", label: "Peaceful" },
-                { value: "easy", label: "Easy" },
-                { value: "normal", label: "Normal" },
-                { value: "hard", label: "Hard" },
-              ]}
-            />
-          </Field>
-          <div className="flex flex-col gap-3">
+            <Column>
+              <Field
+                id="host"
+                label="Where will it run?"
+                hint={`${state.hostGuessed ? "Guessed from this device; change it if the server runs on another one. " : ""}${hostAdvice(state)}`}
+              >
+                <Segmented labelledBy="host-label" describedBy="host-hint" value={state.host} onChange={actions.setHost} options={PLATFORMS.map((p) => ({ value: p.id, label: p.label }))} />
+              </Field>
+              {badFolder && (
+                <div className="pixel -mt-3 flex flex-wrap items-center gap-3 bg-gold-soft px-3 py-2 text-sm">
+                  <AlertTriangle aria-hidden className="h-4 w-4 text-gold" />
+                  <span className="min-w-48 flex-1">
+                    {badFolder === "windows"
+                      ? "The world is set to go in a folder. On Windows that is slow and can damage it."
+                      : "The world is set to go in a folder next to the file, which stacks on a NAS often cannot find."}
+                  </span>
+                  <Button size="sm" onClick={() => (set({ storage: "volume" }), focusField("host"))}>Use a Docker volume</Button>
+                </div>
+              )}
+
+              {state.auto.memory ? (
+                <Field id="memory" label="Memory" envKey="MEMORY">
+                  <div className="pixel slot flex items-center gap-3 py-1.5 pr-1.5 pl-3">
+                    <p id="memory-value" className="min-w-0 flex-1 text-sm text-muted">
+                      <span className="font-semibold text-ink">{s.memory} GB</span>, set automatically for your mods and players.
+                    </p>
+                    <button
+                      id="memory"
+                      type="button"
+                      aria-label="Change the memory"
+                      aria-describedby="memory-value"
+                      className={buttonClass("ghost", "sm")}
+                      onClick={() => {
+                        set({ memory: s.memory });
+                        setTimeout(() => focusField("memory"), 50);
+                      }}
+                    >
+                      Change
+                    </button>
+                  </div>
+                </Field>
+              ) : (
+                <>
+                  <Field id="memory" label="Memory" envKey="MEMORY" hint={memoryAdvice.reason}>
+                    <NumberField id="memory" value={s.memory} min={1} max={32} unit="GB" onChange={(memory) => set({ memory })} describedBy="memory-hint" />
+                  </Field>
+                  <div className={cx("-mt-3 flex flex-wrap items-center gap-3 text-sm", memoryAdvice.gb > s.memory && "pixel bg-copper-soft px-3 py-2")}>
+                    {memoryAdvice.gb > s.memory && (
+                      <>
+                        <Lightbulb aria-hidden className="h-4 w-4 text-copper-ink" />
+                        <span className="min-w-48 flex-1">That may be too little for this setup.</span>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className={memoryAdvice.gb > s.memory ? buttonClass("secondary", "sm") : buttonClass("link", "sm", "text-sm")}
+                      onClick={() => {
+                        actions.autoMemory();
+                        setTimeout(() => focusField("memory"), 50);
+                      }}
+                    >
+                      Set it automatically ({memoryAdvice.gb} GB)
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <Toggle
+                id="backups"
+                label="Automatic backups"
+                hint={oldFile
+                  ? s.backups
+                    ? "Your file already has them. They keep going where they go now."
+                    : "The new file makes no more backups. Those you have stay where they are."
+                  : s.backups
+                    ? `${every}, kept for ${s.backupKeepDays} days in ${backupsPlace(state) === "./backups" ? "a backups folder" : "a Docker volume"}. Only when someone has played.`
+                    : "Saves copies of the world while people play."}
+                checked={s.backups}
+                onChange={(backups) => set({ backups })}
+                envKey="backups"
+              />
+            </Column>
+          </div>
+        </section>
+
+        <SettingsRow title="World and rules" summary={rulesSummary(state)} changed={changedSettings(state, RULES).length}>
+          <Column>
+            <Field id="mode" label="Game mode" envKey="MODE">
+              <Segmented<GameMode>
+                labelledBy="mode-label"
+                value={s.mode}
+                onChange={(mode) => set({ mode })}
+                options={[
+                  { value: "survival", label: "Survival" },
+                  { value: "creative", label: "Creative" },
+                  { value: "adventure", label: "Adventure" },
+                  { value: "spectator", label: "Spectator" },
+                ]}
+              />
+            </Field>
+            <Field id="difficulty" label="Difficulty" envKey="DIFFICULTY">
+              <Segmented<Difficulty>
+                labelledBy="difficulty-label"
+                value={s.difficulty}
+                onChange={(difficulty) => set({ difficulty })}
+                options={[
+                  { value: "peaceful", label: "Peaceful" },
+                  { value: "easy", label: "Easy" },
+                  { value: "normal", label: "Normal" },
+                  { value: "hard", label: "Hard" },
+                ]}
+              />
+            </Field>
             <Toggle id="pvp" label="PvP" hint="Players can hurt each other." checked={s.pvp} onChange={(pvp) => set({ pvp })} envKey="PVP" />
             <Toggle id="hardcore" label="Hardcore" hint="One life: dying turns a player into a spectator." checked={s.hardcore} onChange={(hardcore) => set({ hardcore })} envKey="HARDCORE" />
-          </div>
-        </Section>
-
-        <Section title="Who can join">
-          <Field id="access" label="Access" envKey="ENABLE_WHITELIST" hint={s.whitelistEnabled ? "Only the players below can join. Recommended when the server is reachable from the internet." : "Anyone who knows the address can join."}>
-            <Segmented
-              labelledBy="access-label"
-              value={s.whitelistEnabled ? "list" : "anyone"}
-              onChange={(v) => set({ whitelistEnabled: v === "list" })}
-              options={[
-                { value: "anyone", label: "Anyone with the address" },
-                { value: "list", label: "Only listed players" },
-              ]}
-            />
-          </Field>
-          {s.whitelistEnabled && (
-            <Field id="whitelist" label="Allowed players" envKey="WHITELIST" hint="Java usernames, separated by commas or new lines. Add yourself too.">
-              <TextArea id="whitelist" placeholder="Steve, Alex" value={s.whitelist} onChange={(e) => set({ whitelist: e.target.value })} aria-describedby="whitelist-hint" />
+            <Field id="max-players" label="Max players" envKey="MAX_PLAYERS">
+              <NumberField id="max-players" value={s.maxPlayers} min={1} max={100} onChange={(maxPlayers) => set({ maxPlayers })} />
             </Field>
-          )}
-          <Field id="ops" label="Operators" optional envKey="OPS" hint="Players with admin commands, like /gamemode and /kick.">
-            <TextInput id="ops" placeholder="Your username" value={s.ops} onChange={(e) => set({ ops: e.target.value })} aria-describedby="ops-hint" />
-          </Field>
-          <Field id="max-players" label="Max players" envKey="MAX_PLAYERS">
-            <NumberField id="max-players" value={s.maxPlayers} min={1} max={100} onChange={(maxPlayers) => set({ maxPlayers })} />
-          </Field>
-        </Section>
-
-        <Section title="Performance" description="The server's computer needs this memory plus 1–2 GB for itself.">
-          <Field id="memory" label="Memory" envKey="MEMORY" hint={memoryAdvice.reason}>
-            <NumberField id="memory" value={s.memory} min={1} max={32} unit="GB" onChange={(memory) => set({ memory })} describedBy="memory-hint" />
-          </Field>
-          {memoryAdvice.gb !== s.memory && (
-            <div className="pixel -mt-3 flex flex-wrap items-center gap-3 bg-copper-soft px-3 py-2 text-sm">
-              <Lightbulb aria-hidden className="h-4 w-4 text-copper-ink" />
-              <span className="flex-1">We suggest {memoryAdvice.gb} GB for this setup.</span>
-              <Button size="sm" onClick={() => set({ memory: memoryAdvice.gb })}>Use {memoryAdvice.gb} GB</Button>
-            </div>
-          )}
-          <Field id="view-distance" label="View distance" envKey="VIEW_DISTANCE" hint="How far players see, in chunks. Lower saves CPU and memory.">
-            <NumberField id="view-distance" value={s.viewDistance} min={3} max={32} unit="chunks" onChange={(viewDistance) => set({ viewDistance })} describedBy="view-distance-hint" />
-          </Field>
-          <Field id="sim-distance" label="Simulation distance" envKey="SIMULATION_DISTANCE" hint="How far crops grow and machines run around each player.">
-            <NumberField id="sim-distance" value={s.simulationDistance} min={3} max={32} unit="chunks" onChange={(simulationDistance) => set({ simulationDistance })} describedBy="sim-distance-hint" />
-          </Field>
-        </Section>
-
-        <Section title="World">
-          <Field id="seed" label="Seed" optional envKey="SEED" hint="Leave empty for a random world. Only applies when the world is first created.">
-            <div className="flex gap-2">
-              <TextInput id="seed" placeholder="Random" value={s.seed} onChange={(e) => set({ seed: e.target.value })} aria-describedby="seed-hint" />
-              <Button aria-label="Random seed" className="w-11 px-0" onClick={() => set({ seed: String(Math.floor(Math.random() * 2 ** 52) - 2 ** 51) })}>
-                <Dices aria-hidden className="h-4 w-4" />
-              </Button>
-            </div>
-          </Field>
-          <Field id="level" label="World type" envKey="LEVEL_TYPE">
-            <Segmented<LevelType>
-              labelledBy="level-label"
-              value={s.levelType}
-              onChange={(levelType) => set({ levelType })}
-              options={[
-                { value: "minecraft:normal", label: "Normal" },
-                { value: "minecraft:large_biomes", label: "Large biomes" },
-                { value: "minecraft:amplified", label: "Amplified" },
-                { value: "minecraft:flat", label: "Flat" },
-              ]}
-            />
-          </Field>
-        </Section>
-
-        <Section title="Hosting">
-          <Field id="port" label="Port" envKey="ports" error={portErr} hint={`Players connect to your-address:${s.port}. Keep 25565 unless it is taken.`}>
-            <TextInput
-              id="port"
-              inputMode="numeric"
-              className="max-w-40 font-mono"
-              value={Number.isNaN(s.port) ? "" : String(s.port)}
-              onChange={(e) => set({ port: e.target.value.trim() === "" ? NaN : Number(e.target.value) })}
-              onBlur={() => touch("port")}
-              aria-invalid={!!portErr}
-              aria-describedby={describedBy("port", { hint: true, error: portErr })}
-            />
-          </Field>
-          <Field
-            id="storage"
-            label="Where the world is stored"
-            envKey="volumes"
-            hint={s.storage === "folder" ? "A data folder next to the compose file: easy to find and copy." : "A Docker-managed volume: best on Windows, NAS and Portainer."}
-          >
-            <Segmented
-              labelledBy="storage-label"
-              value={s.storage}
-              onChange={(storage) => set({ storage })}
-              options={[
-                { value: "folder", label: "Folder next to the file" },
-                { value: "volume", label: "Docker volume" },
-              ]}
-            />
-          </Field>
-          <Toggle
-            id="backups"
-            label="Automatic backups"
-            hint="Saves the world into a backups folder while people are playing."
-            checked={s.backups}
-            onChange={(backups) => set({ backups })}
-            envKey="backups"
-          />
-          {s.backups && (
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field id="backup-interval" label="How often" envKey="BACKUP_INTERVAL">
-                <Select id="backup-interval" value={s.backupInterval} onChange={(e) => set({ backupInterval: e.target.value })}>
-                  {BACKUP_INTERVALS.map((b) => <option key={b.value} value={b.value}>{b.label}</option>)}
-                </Select>
-              </Field>
-              <Field id="backup-keep" label="Keep for" envKey="PRUNE_BACKUPS_DAYS">
-                <NumberField id="backup-keep" value={s.backupKeepDays} min={1} max={90} unit="days" onChange={(backupKeepDays) => set({ backupKeepDays })} />
-              </Field>
-            </div>
-          )}
-        </Section>
-
-        <section className="pixel card @4xl:col-span-2">
-          <button
-            type="button"
-            onClick={() => setAdvanced(!advanced)}
-            aria-expanded={advanced}
-            aria-controls="advanced-settings"
-            className="flex w-full items-center justify-between gap-3 px-4 py-4 text-left sm:px-6"
-          >
-            <span>
-              <span className="block text-lg font-semibold">Advanced</span>
-              <span className="block text-sm text-muted">5 settings: online mode, flight, command blocks, spawn protection, time zone</span>
-            </span>
-            <ChevronDown aria-hidden className={cx("h-5 w-5 shrink-0 text-faint transition-transform", advanced && "rotate-180")} />
-          </button>
-          {advanced && (
-            <div id="advanced-settings" className="grid gap-6 border-t-2 border-line px-4 py-5 sm:px-6 @4xl:grid-cols-2 @4xl:gap-x-10">
-              {/* Switches in one column, values in the other, so rows never leave ragged gaps. */}
-              <div className="flex flex-col gap-4">
-                <Toggle id="online" label="Online mode" hint="Checks every account with Mojang. Keep on unless you know why not; off lets anyone use any name." checked={s.onlineMode} onChange={(onlineMode) => set({ onlineMode })} envKey="ONLINE_MODE" />
-                <Toggle id="flight" label="Allow flight" hint="On by default here: modded movement often trips the anti-fly kick." checked={s.allowFlight} onChange={(allowFlight) => set({ allowFlight })} envKey="ALLOW_FLIGHT" />
-                <Toggle id="command-blocks" label="Command blocks" checked={s.commandBlocks} onChange={(commandBlocks) => set({ commandBlocks })} envKey="ENABLE_COMMAND_BLOCK" />
+          </Column>
+          <Column>
+            <Field id="seed" label="Seed" optional envKey="SEED" hint="Leave empty for a random world. Only applies when the world is first created.">
+              <div className="flex gap-2">
+                <TextInput id="seed" placeholder="Random" value={s.seed} onChange={(e) => set({ seed: e.target.value })} aria-describedby="seed-hint" />
+                <Button aria-label="Random seed" className="w-11 px-0" onClick={() => set({ seed: String(Math.floor(Math.random() * 2 ** 52) - 2 ** 51) })}>
+                  <Dices aria-hidden className="h-4 w-4" />
+                </Button>
               </div>
-              <div className="flex flex-col gap-6">
-                <Field id="spawn-protection" label="Spawn protection" envKey="SPAWN_PROTECTION" hint="Radius around spawn that only operators can change. 0 turns it off.">
-                  <NumberField id="spawn-protection" value={s.spawnProtection} min={0} max={64} unit="blocks" onChange={(spawnProtection) => set({ spawnProtection })} describedBy="spawn-protection-hint" />
+            </Field>
+            <Field id="level" label="World type" envKey="LEVEL_TYPE">
+              <Segmented<LevelType>
+                labelledBy="level-label"
+                value={s.levelType}
+                onChange={(levelType) => set({ levelType })}
+                options={[
+                  { value: "minecraft:normal", label: "Normal" },
+                  { value: "minecraft:large_biomes", label: "Large biomes" },
+                  { value: "minecraft:amplified", label: "Amplified" },
+                  { value: "minecraft:flat", label: "Flat" },
+                ]}
+              />
+            </Field>
+            <Field id="motd" label="Message of the day" envKey="MOTD" hint="Shown under the name in the multiplayer list.">
+              <TextInput id="motd" value={s.motd} maxLength={120} onChange={(e) => set({ motd: e.target.value })} aria-describedby="motd-hint" />
+            </Field>
+            <Field id="icon" label="Server icon URL" optional envKey="ICON" hint="A direct link to a square PNG or JPG, downloaded once. Avoid wiki images (Fandom) and Discord links: those sites block the download and the server won't start.">
+              <TextInput id="icon" type="url" placeholder="https://…/icon.png" value={s.iconUrl} onChange={(e) => set({ iconUrl: e.target.value })} aria-describedby="icon-hint" />
+            </Field>
+            <ServerListPreview name={state.serverName} motd={s.motd} icon={s.iconUrl} players={s.maxPlayers} />
+          </Column>
+        </SettingsRow>
+
+        <SettingsRow title="Advanced" summary={advancedSummary(state)} changed={changedSettings(state, ADVANCED).length} problem={!!portErr}>
+          <Column>
+            <Field id="port" label="Port" envKey="ports" error={portErr} hint={`Players connect to your-address:${s.port}. Keep 25565 unless it is taken.`}>
+              <TextInput
+                id="port"
+                inputMode="numeric"
+                className="max-w-40 font-mono"
+                value={Number.isNaN(s.port) ? "" : String(s.port)}
+                onChange={(e) => set({ port: e.target.value.trim() === "" ? NaN : Number(e.target.value) })}
+                aria-invalid={!!portErr}
+                aria-describedby={describedBy("port", { hint: true, error: portErr })}
+              />
+            </Field>
+            <Field
+              id="storage"
+              label="Where the world is stored"
+              envKey="volumes"
+              hint={mount !== "./data" && mount !== "mc-data" ? `Your server keeps it in ${mount}, and so does the new file.` : s.storage === "folder" ? "A data folder next to the compose file: easy to find and copy." : "A Docker-managed volume: best on Windows, NAS and Portainer."}
+            >
+              <Segmented
+                labelledBy="storage-label"
+                value={s.storage}
+                onChange={(storage) => set({ storage })}
+                options={[
+                  { value: "folder", label: "Folder next to the file" },
+                  { value: "volume", label: "Docker volume" },
+                ]}
+              />
+            </Field>
+            {s.backups && (
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field id="backup-interval" label="How often to back up" envKey="BACKUP_INTERVAL">
+                  <Select id="backup-interval" value={s.backupInterval} onChange={(e) => set({ backupInterval: e.target.value })}>
+                    {!BACKUP_INTERVALS.some((b) => b.value === s.backupInterval) && <option value={s.backupInterval}>Every {s.backupInterval}</option>}
+                    {BACKUP_INTERVALS.map((b) => <option key={b.value} value={b.value}>{b.label}</option>)}
+                  </Select>
                 </Field>
-                <Field id="timezone" label="Time zone" optional envKey="TZ" hint="For log timestamps. Filled in from your browser.">
-                  <TextInput id="timezone" className="font-mono" value={s.timezone} onChange={(e) => set({ timezone: e.target.value })} aria-describedby="timezone-hint" />
+                <Field id="backup-keep" label="Keep backups for" envKey="PRUNE_BACKUPS_DAYS">
+                  <NumberField id="backup-keep" value={s.backupKeepDays} min={1} max={90} unit="days" onChange={(backupKeepDays) => set({ backupKeepDays })} />
                 </Field>
               </div>
-            </div>
-          )}
-        </section>
+            )}
+            <Field id="view-distance" label="View distance" envKey="VIEW_DISTANCE" hint="How far players see, in chunks. Lower saves CPU and memory.">
+              <NumberField id="view-distance" value={s.viewDistance} min={3} max={32} unit="chunks" onChange={(viewDistance) => set({ viewDistance })} describedBy="view-distance-hint" />
+            </Field>
+            <Field id="sim-distance" label="Simulation distance" envKey="SIMULATION_DISTANCE" hint="How far crops grow and machines run around each player.">
+              <NumberField id="sim-distance" value={s.simulationDistance} min={3} max={32} unit="chunks" onChange={(simulationDistance) => set({ simulationDistance })} describedBy="sim-distance-hint" />
+            </Field>
+          </Column>
+          <Column>
+            <Toggle id="online" label="Online mode" hint="Checks every account with Mojang. Keep on unless you know why not; off lets anyone use any name." checked={s.onlineMode} onChange={(onlineMode) => set({ onlineMode })} envKey="ONLINE_MODE" />
+            <Toggle id="flight" label="Allow flight" hint="On by default here: modded movement often trips the anti-fly kick." checked={s.allowFlight} onChange={(allowFlight) => set({ allowFlight })} envKey="ALLOW_FLIGHT" />
+            <Toggle id="command-blocks" label="Command blocks" checked={s.commandBlocks} onChange={(commandBlocks) => set({ commandBlocks })} envKey="ENABLE_COMMAND_BLOCK" />
+            <Field id="spawn-protection" label="Spawn protection" envKey="SPAWN_PROTECTION" hint="Radius around spawn that only operators can change. 0 turns it off.">
+              <NumberField id="spawn-protection" value={s.spawnProtection} min={0} max={64} unit="blocks" onChange={(spawnProtection) => set({ spawnProtection })} describedBy="spawn-protection-hint" />
+            </Field>
+            <Field id="timezone" label="Time zone" optional envKey="TZ" hint="For log timestamps. Filled in from your browser.">
+              <TextInput id="timezone" className="font-mono" value={s.timezone} onChange={(e) => set({ timezone: e.target.value })} aria-describedby="timezone-hint" />
+            </Field>
+          </Column>
+        </SettingsRow>
       </div>
     </div>
   );

@@ -1,0 +1,337 @@
+// A server that already runs: what its file sets up, and which changes would hurt its world.
+import type { Issue } from "../hooks/useBuilder";
+import { FOLDER, backupsPlace, buildCompose, buildEnvironment, composeName, dataSource, installsOnServer, pinnedProjects, playerMods, serviceName } from "./compose";
+import { isHostPath, playerNames, withoutVariables } from "./composeFile";
+import { editCompose, stuckImage } from "./editCompose";
+import { FRIEND_STEPS, UPDATE_STARTED, hasStarted, updateSteps } from "./guide";
+import type { GameVersion } from "./modrinth";
+import { buildOf, toProjectName, type BuilderState, type Deployed, type FriendsHave } from "./state";
+import { listNames } from "./text";
+
+/** The mods that run on the server, with their builds. */
+export const runningMods = (state: Pick<BuilderState, "mods">): Deployed["mods"] =>
+  state.mods.filter((m) => m.status === "ok" && installsOnServer(m)).map((m) => ({ id: m.projectId, title: m.title, build: buildOf(m) }));
+
+/** The server that the file for this setup makes. */
+export function describeServer(state: BuilderState): Deployed {
+  const data = dataSource(state);
+  const kept = state.carried && data === state.carried.data ? state.carried : null;
+  return {
+    imported: state.deployed?.imported ?? false,
+    mcVersion: state.mcVersion,
+    service: serviceName(state),
+    project: composeName(state),
+    data,
+    alsoAt: state.carried?.alsoAt ?? [],
+    volumeByProject: kept ? kept.volumeByProject : !isHostPath(data),
+    keys: [...new Set([...(state.deployed?.keys ?? []), ...(state.pending?.keys ?? []), ...Object.keys(buildEnvironment(state))])],
+    mods: runningMods(state),
+    // Turning the whitelist off does not empty the server's own list, which counts again once it is back on.
+    whitelist: state.server.whitelistEnabled
+      ? playerNames(state.server.whitelist)
+      : [...new Set([...(state.deployed ? [state.deployed] : []), ...unconfirmed(state)].flatMap((s) => s.whitelist ?? []))],
+    ops: playerNames(state.server.ops),
+    friends: playerMods(state, true).map((p) => p.versionId),
+    // Backups that were turned off are still there, and new ones go next to them.
+    print: kitPrint(state),
+    backups: state.server.backups ? backupsPlace(state) : state.deployed ? (state.pending ?? state.deployed).backups : null,
+  };
+}
+
+/**
+ * Changes whenever the kit would: another file for the server, or other mods for the players. The
+ * two parts are apart because the compose file can also be taken alone.
+ */
+export function kitPrint(state: BuilderState): string {
+  const hash = (text: string) => {
+    let h = 5381;
+    for (let i = 0; i < text.length; i++) h = (Math.imul(h, 33) ^ text.charCodeAt(i)) >>> 0;
+    return `${text.length}-${h.toString(36)}`;
+  };
+  return `${hash(buildCompose(state))}/${hash(playerMods(state, true).map((p) => p.versionId).join("\n"))}`;
+}
+const playersPart = (print: string) => print.split("/")[1];
+
+const toldFriends = (s: BuilderState) => Object.values(FRIEND_STEPS).some((title) => s.guideDone.includes(`update:${title}`));
+
+/** Marks that steps were ticked for a file that had already left. */
+const AFTER_FILE = "update:after file";
+
+/** Friends with the players' folder of the last file. */
+function withKit(s: BuilderState): FriendsHave | null {
+  const last = s.pending ?? s.deployed;
+  return last?.friends ? { mods: last.friends, version: last.mcVersion } : s.friendsHave;
+}
+
+/** For a server from before this page kept track: what its friends most likely play with. */
+function guessFriends(server: Deployed, state: BuilderState): FriendsHave {
+  const have = new Set(server.mods.flatMap((m) => [m.build.versionId, ...m.build.requiredDeps.map((d) => d.versionId)]).filter((id) => id !== null));
+  // An imported file does not have the mods that only players use, so those count as new. For a kit made
+  // here they were in the players' folder, and the recommended ones were not yet.
+  if (!server.imported) {
+    const must = new Set(playerMods(state).map((p) => p.projectId));
+    const onServer = new Set(pinnedProjects(state).map((p) => p.projectId));
+    for (const p of playerMods(state, true)) {
+      if (!must.has(p.projectId)) have.delete(p.versionId);
+      else if (!onServer.has(p.projectId) && state.mcVersion === server.mcVersion) have.add(p.versionId);
+    }
+  }
+  return { mods: [...have], version: server.mcVersion };
+}
+
+function friendsHave(server: Deployed, state: BuilderState, handingOut = false): FriendsHave {
+  const last = state.pending ?? server;
+  if (toldFriends(state) && last.friends) {
+    const now = playerMods(state, true).map((p) => p.versionId);
+    const same = last.mcVersion === state.mcVersion && now.length === last.friends.length && now.every((id) => last.friends!.includes(id));
+    // The ticked step stays as it is until there is something else to tell.
+    if (handingOut || !same) return { mods: last.friends, version: last.mcVersion };
+  }
+  return state.friendsHave ?? guessFriends(server, state);
+}
+
+/** What the players have to change when the file for this setup replaces the one that server runs. */
+function forFriends(server: Deployed, state: BuilderState) {
+  const have = friendsHave(server, state);
+  return {
+    mods: playerMods(state, true).filter((p) => !have.mods.includes(p.versionId)).length,
+    version: have.version && have.version !== state.mcVersion ? state.mcVersion : null,
+    needed: playerMods(state).length > 0,
+  };
+}
+
+/** Files that left the app and that the server could be running, although nobody said so. */
+const unconfirmed = ({ pending }: BuilderState): Deployed[] => (pending ? [pending, ...(pending.before ?? [])] : []);
+
+/**
+ * Remembers a file that left the app. If it holds changes that can cost the running server its world,
+ * that server stays on record, with its warnings and steps, until the user says that it runs the new file.
+ */
+export function handOut(current: BuilderState, file: BuilderState, kit = false): BuilderState {
+  // Another server took its place while the file was being made.
+  if (current.deployed !== file.deployed) return current;
+  const next = describeServer(file);
+  const print = kitPrint(file);
+  const ticks = { ...file, guideDone: current.guideDone, friendsHave: current.friendsHave };
+  // A finished update starts its steps over. One that is under way needs this file for its next step.
+  // Ticks made after the last file left are for that one, not for another.
+  const last = file.pending ?? file.deployed;
+  const restart = current.guideDone.includes(UPDATE_STARTED) || (current.guideDone.includes(AFTER_FILE) && last?.print !== print);
+  const told = Object.values(FRIEND_STEPS).map((title) => `update:${title}`);
+  const now: BuilderState = {
+    ...current,
+    // With the same mods for the players, the compose file alone brings the last kit up to date.
+    handed: kit || (current.handed !== null && playersPart(current.handed) === playersPart(print)) ? print : current.handed,
+    friendsHave: file.deployed ? friendsHave(file.deployed, ticks, true) : { mods: next.friends!, version: next.mcVersion },
+    guideDone: current.guideDone.filter((key) => !(restart ? key.startsWith("update:") : told.includes(key))),
+  };
+  if (!file.deployed || !riskIssues(file).length) return { ...now, deployed: next, pending: null };
+  // Files that this one just continues are not worth remembering.
+  const before = unconfirmed(file).filter((p) => doubtIssues(p, file).length || lostAccess([p], file).length).slice(0, 5).map((p) => ({ ...p, before: undefined }));
+  return { ...now, pending: { ...next, before } };
+}
+
+/** The user says that the server runs the last file. */
+export const confirmPending = (s: BuilderState): BuilderState =>
+  s.pending
+    ? {
+        ...s,
+        deployed: { ...s.pending, before: undefined },
+        pending: null,
+        friendsHave: toldFriends(s) ? withKit(s) : s.friendsHave && { ...s.friendsHave, version: s.friendsHave.version || s.pending.mcVersion },
+        guideDone: s.guideDone.filter((key) => !key.startsWith("update:")),
+      }
+    : s;
+
+/** The user says that no earlier file ever ran, so friends start with the last kit. */
+export const neverRan = (s: BuilderState): BuilderState => ({ ...confirmPending(s), friendsHave: withKit(s) });
+
+/** Whether the last file that left the app is the one for this setup. */
+export const isHandedOut = (s: BuilderState) => (s.pending ?? s.deployed)?.print === kitPrint(s);
+
+/** Ticks a step of the run guide, or takes the tick off. */
+export function tickStep(s: BuilderState, key: string, done?: boolean): BuilderState {
+  const has = s.guideDone.includes(key);
+  if (has === (done ?? !has)) return s;
+  if (has) return { ...s, guideDone: s.guideDone.filter((k) => k !== key) };
+  const next = { ...s, guideDone: [...s.guideDone, key] };
+  if (key.startsWith("update:")) {
+    return isHandedOut(s) ? { ...next, guideDone: [...new Set([...next.guideDone, AFTER_FILE])] } : next;
+  }
+  // With the first start, friends begin with the last kit, whatever was downloaded before it.
+  return !s.deployed?.imported && !hasStarted(s.guideDone) && hasStarted(next.guideDone) ? { ...next, friendsHave: withKit(s) } : next;
+}
+
+/** Whether the file for this setup goes to a server that runs, and needs its update steps instead of a first start. */
+export const replacesServer = (s: BuilderState) => !!s.deployed && (s.deployed.imported || riskIssues(s).length > 0);
+
+/** "family" -> "family-2", "Friends SMP 2" -> "Friends SMP 3" */
+function nextName(name: string) {
+  const [, base, dash, n] = name.trim().match(/^(.*?)(?:([ _-])(\d+))?$/)!;
+  return base ? `${base}${dash ?? (base.includes(" ") ? " " : "-")}${Number(n ?? 1) + 1}` : "my-server-2";
+}
+
+/**
+ * The same setup for another server. Docker tells servers apart by the project's name: with the old
+ * one, starting the new server would replace the running one and could open its world.
+ */
+export const asNewServer = (s: BuilderState): BuilderState => ({
+  ...s,
+  carried: null,
+  deployed: null,
+  pending: null,
+  handed: null,
+  friendsHave: null,
+  guideDone: [],
+  rconPassword: "",
+  serverName: nextName(toProjectName(s.serverName) ? s.serverName : ""),
+  // What the old file's variables stood for is not there for another server.
+  server: s.carried ? withoutVariables(s.server) : s.server,
+});
+
+/** The steps to put the file for this setup in the place of the one that server runs. */
+export function stepsToUpdate(server: Deployed, state: BuilderState) {
+  return updateSteps({
+    service: server.service,
+    data: server.data,
+    alsoAt: server.alsoAt,
+    folder: isHostPath(server.data ?? ""),
+    sameWorld: !worldIssue(server, state),
+    readsFolder: dataSource(state) === FOLDER,
+    friends: forFriends(server, state),
+    commands: lostAccess([server, ...unconfirmed(state)], state).map(({ list, name }) => `docker compose exec ${serviceName(state)} rcon-cli ${list === "ops" ? "deop" : "whitelist remove"} ${name}`),
+  });
+}
+
+/**
+ * Players that one of these servers let in or made operators, and that this setup does not list. The
+ * image only adds to the server's own lists, unless the file tells it to synchronize them.
+ */
+function lostAccess(servers: Deployed[], state: BuilderState): { list: "whitelist" | "ops"; name: string }[] {
+  if (!servers.some((s) => s.whitelist?.length || s.ops?.length)) return [];
+  const env = buildEnvironment(state);
+  const synced = (name: string) => !!env[name] && (/^synchronize$/i.test(env[`EXISTING_${name}_FILE`] ?? "") || /^true$/i.test(env[`OVERRIDE_${name}`] ?? ""));
+  const gone = (list: "whitelist" | "ops") => {
+    const now = new Set(playerNames(state.server[list]).map((n) => n.toLowerCase()));
+    const had = new Map(servers.flatMap((s) => s[list] ?? []).map((n) => [n.toLowerCase(), n]));
+    return synced(list.toUpperCase()) ? [] : [...had].filter(([key]) => !now.has(key)).map(([, name]) => ({ list, name }));
+  };
+  return [...(state.server.whitelistEnabled ? gone("whitelist") : []), ...gone("ops")];
+}
+
+function accessIssues(servers: Deployed[], state: BuilderState): Issue[] {
+  const gone = lostAccess(servers, state);
+  return (["whitelist", "ops"] as const).flatMap((list): Issue[] => {
+    const names = gone.filter((g) => g.list === list).map((g) => g.name);
+    return names.length
+      ? [{
+          level: "warning", tab: "server", field: list,
+          message: `The server keeps its own list of ${list === "ops" ? "operators" : "allowed players"}, so ${listNames(names)} ${names.length === 1 ? "stays" : "stay"} on it after the update. The update steps in Export have the command that changes this.`,
+        }]
+      : [];
+  });
+}
+
+/** Negative when `a` is the older version; null when that cannot be told. Snapshots only have an order in Fabric's list, newest first. */
+export function compareVersions(a: string, b: string, versions: GameVersion[] = []): number | null {
+  if (![a, b].every((v) => /^\d+(\.\d+)*$/.test(v))) {
+    const [i, j] = [a, b].map((v) => versions.findIndex((x) => x.version === v));
+    return i < 0 || j < 0 ? null : j - i;
+  }
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const diff = (x[i] ?? 0) - (y[i] ?? 0);
+    if (diff) return diff;
+  }
+  return 0;
+}
+
+const nameOf = (server: Deployed) => (server.imported ? "Your server" : "The server you downloaded before");
+
+/** Set when the new file would not open the world the server has. */
+function worldIssue(last: Deployed, state: BuilderState): Issue | null {
+  const data = dataSource(state);
+  if (last.data === null) {
+    const copy = `Your old file does not say where the world is kept, so Docker has it in a volume without a name. Before you take that server down, copy it with “docker compose cp ${last.service}:/data ./data” in its folder; otherwise the new file starts with an empty world.`;
+    return { level: "warning", tab: "server", field: "storage", message: state.server.storage === "folder" ? copy : `${copy} For that, store the world in a folder next to the file.` };
+  }
+  if (last.data !== data)
+    return {
+      level: "warning", tab: "server", field: "storage",
+      message: `${nameOf(last)} keeps the world in ${last.data}, but this file uses ${data}, so it would start with an empty world. Change it back, or move the world first.`,
+    };
+  if (last.volumeByProject && composeName(state) !== last.project)
+    return {
+      level: "warning", tab: "server", field: "server-name",
+      message: `Docker finds the world by the server's name, so with a new name it would start with an empty one. Change it back to “${last.project ?? state.carried?.serverName}” to keep the world.`,
+    };
+  return null;
+}
+
+function versionIssue(last: Deployed, state: BuilderState, versions?: GameVersion[]): Issue | null {
+  const { mcVersion: next } = state;
+  if (!next || last.mcVersion === next) return null;
+  const order = last.mcVersion ? compareVersions(next, last.mcVersion, versions) : null;
+  const message = !last.mcVersion
+    ? `Your old file does not fix the Minecraft version, and this one sets ${next}. If your server is already on a newer one, its world cannot be opened. Check the version in the game or in the server log first.`
+    : order === null
+      ? `${nameOf(last)} is on Minecraft ${last.mcVersion}. A world cannot go back to an older version, so check that ${next} is newer, and back the world up first.`
+      : order < 0
+        ? `${nameOf(last)} is on Minecraft ${last.mcVersion}. Its world cannot be opened in the older ${next}; you would need a backup from that version or a new world.`
+        : `${nameOf(last)} is on Minecraft ${last.mcVersion}. Moving its world to ${next} cannot be undone, so back it up first.`;
+  return { level: "warning", tab: "version", field: "choose-version", message };
+}
+
+/** Mods the server has and this setup does not. Those still being checked, or left out for having no build, have their own message. */
+function goneMods(last: Deployed, state: BuilderState) {
+  const now = new Map(state.mods.map((m) => [m.projectId, m]));
+  const installed = new Set(pinnedProjects(state).map((p) => p.projectId));
+  return last.mods.filter(({ id }) => !installed.has(id) && (!now.has(id) || now.get(id)!.status === "ok"));
+}
+
+const blocksGone = (titles: string[]) => `If ${titles.length === 1 ? "it adds" : "they add"} blocks or items, those disappear from the world.`;
+
+/** What goes wrong if the server already runs an earlier file that nobody confirmed. Going forward from it is fine. */
+function doubtIssues(maybe: Deployed, state: BuilderState, versions?: GameVersion[], known: string[] = []): Issue[] {
+  const issues: Issue[] = [];
+  const add = (tab: Issue["tab"], field: string | undefined, text: string) =>
+    issues.push({ level: "warning", tab, ...(field ? { field } : {}), message: `If your server already runs a file you downloaded before, ${text}` });
+  const next = state.mcVersion;
+  if (next && maybe.mcVersion !== next) {
+    const order = compareVersions(next, maybe.mcVersion, versions);
+    if (order === null) add("version", "choose-version", `its world is on Minecraft ${maybe.mcVersion}. A world cannot go back to an older version, so check that ${next} is newer.`);
+    else if (order < 0) add("version", "choose-version", `its world is on Minecraft ${maybe.mcVersion} and cannot be opened in the older ${next}.`);
+  }
+  const data = dataSource(state);
+  if (maybe.data !== data) add("server", "storage", `its world is in ${maybe.data}, but this file uses ${data} and would start with another one.`);
+  else if (maybe.volumeByProject && composeName(state) !== maybe.project) add("server", "server-name", `its world belongs to the name “${maybe.project ?? state.carried?.serverName}”, and with another name it would start with an empty one.`);
+  const gone = goneMods(maybe, state).filter((m) => !known.includes(m.id)).map((m) => m.title);
+  if (gone.length) add("mods", undefined, `it has ${listNames(gone)}, and this setup does not. ${blocksGone(gone)}`);
+  return issues;
+}
+
+/** Changes against the running server that can cost its world. `versions` is Fabric's list, to put snapshots in order. */
+export function riskIssues(state: BuilderState, versions?: GameVersion[]): Issue[] {
+  const last = state.deployed;
+  if (!last) return [];
+  const issues = [versionIssue(last, state, versions), worldIssue(last, state)].filter((i) => i !== null);
+  const stuck = stuckImage(state);
+  if (stuck)
+    issues.push({
+      level: "warning", tab: "version", field: "choose-version",
+      message: `Your file fixes the image to ${stuck.image}, and this page leaves that as it is. Minecraft ${state.mcVersion} needs another Java, so change that line to itzg/minecraft-server:${stuck.tag}, or the server may not start.`,
+    });
+  const stray = state.carried ? editCompose(state).strayBackups : [];
+  if (stray.length)
+    issues.push({
+      level: "warning", tab: "server", field: "storage",
+      message: `This page cannot tell whether ${listNames(stray)} in your file ${stray.length === 1 ? "saves" : "save"} this world. Once the world is in ${dataSource(state)}, make sure ${stray.length === 1 ? "that service reads" : "those services read"} it from there, or your backups keep an old one.`,
+    });
+  const gone = goneMods(last, state);
+  const titles = gone.map((m) => m.title);
+  if (gone.length) issues.push({ level: "warning", tab: "mods", message: `${nameOf(last)} has ${listNames(titles)}, and this setup does not. ${blocksGone(titles)}` });
+
+  const maybe = unconfirmed(state);
+  issues.push(...accessIssues([last, ...maybe], state), ...maybe.flatMap((p) => doubtIssues(p, state, versions, gone.map((m) => m.id))));
+  return issues.filter((i, at) => issues.findIndex((x) => x.message === i.message) === at);
+}

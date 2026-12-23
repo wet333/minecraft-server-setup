@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildCompose } from "./compose";
+import { parse } from "yaml";
+import { buildCompose, buildEnvironment, extraPorts, hostPort } from "./compose";
+import { asNewServer, handOut, riskIssues } from "./existing";
 import { dep, mod, state } from "./fixtures";
 import { importCompose } from "./importCompose";
-import { DEFAULT_SERVER } from "./state";
+import { DEFAULT_SERVER, DEFAULT_STATE, type BuilderState, type ServerConfig } from "./state";
 
 describe("importCompose", () => {
   it("reads the original hand-written compose of this repository", () => {
@@ -29,7 +31,10 @@ describe("importCompose", () => {
     const { patch, modRefs, warnings } = importCompose(text);
     expect(patch.mcVersion).toBe("1.21");
     expect(patch.server).toMatchObject({ motd: "Coolify awet333 Minecraft Server", difficulty: "hard", pvp: false, memory: 8 });
-    expect(modRefs).toEqual(["fabric-api", "fallingtree", "tectonic", "simple-voice-chat"]);
+    expect(modRefs).toEqual([
+      { ref: "fabric-api", pin: "oGwyXeEI" }, { ref: "fallingtree", pin: "9n1NLElA" },
+      { ref: "tectonic", pin: "mSYrCaov" }, { ref: "simple-voice-chat", pin: "Fku4RjPN" },
+    ]);
     expect(warnings).toEqual([]);
   });
 
@@ -43,18 +48,369 @@ describe("importCompose", () => {
     expect(patch.serverName).toBe("friends");
     expect(patch.loaderVersion).toBe("0.16.10");
     expect(patch.server).toEqual(original.server);
-    expect(modRefs).toEqual(["waystones", "balm"]);
+    expect(modRefs).toEqual([{ ref: "waystones", pin: "waystones-v" }, { ref: "balm", pin: "balm-v" }]);
   });
 
-  it("accepts list-style environments, MEMORY and megabytes", () => {
-    const text = ["services:", "  server:", "    image: itzg/minecraft-server:java21", "    environment:", "      - TYPE=PAPER", "      - MEMORY=3072M", "      - VERSION=LATEST"].join("\n");
-    const { patch, warnings } = importCompose(text);
-    expect(patch.server).toMatchObject({ memory: 3 });
-    expect(patch.mcVersion).toBeUndefined();
-    expect(warnings).toHaveLength(2);
+  const load = (text: string): BuilderState => {
+    const { patch, deployed } = importCompose(text);
+    return { ...DEFAULT_STATE, eulaAccepted: true, ...patch, deployed: deployed && { ...deployed, mods: [] } };
+  };
+  const change = (s: BuilderState, server: Partial<ServerConfig>): BuilderState => ({ ...s, server: { ...s.server, ...server } });
+  /** The file this tool writes after importing `text`. */
+  const again = (text: string, server: Partial<ServerConfig> = {}) => parse(buildCompose(change(load(text), server)));
+  const file = (env: string[], rest: string[] = [], top: string[] = []) =>
+    ["services:", "  minecraft:", "    image: itzg/minecraft-server", ...rest, "    environment:", "      EULA: TRUE", "      TYPE: FABRIC", ...env.map((e) => `      ${e}`), ...top, ""].join("\n");
+
+  it("gives back the same text when nothing changed", () => {
+    const text = [
+      "# The server for the family", "x-logging: &logging", "  options:", "    max-size: 10m", "",
+      "services:", "  minecraft:", "    container_name: mc", "    image: itzg/minecraft-server:java21-alpine # pinned", "    logging: *logging",
+      "    ports:", "      - 127.0.0.1:25565:25565", "      - 24460:24454/udp", "      - target: 8123", "        published: 8124",
+      "    env_file: secrets.env", "    environment:", "      EULA: TRUE", "      TYPE: FABRIC", "      VERSION: 1.21.1", "      FABRIC_LOADER_VERSION: 0.16.10",
+      "      DIFFICULTY: ${DIFF}", "      MAX_MEMORY: 75%", "      # Low pauses", "      JVM_XX_OPTS: -XX:+UseZGC", "      SEED: -8913466909937400889", "      OPS: |", "        Steve", "        Alex",
+      "    volumes:", "      - type: volume", "        source: games", "        target: /data", "        volume:", "          subpath: mc", "      - /ssd/world:/data/world",
+      "    networks:", "      - proxy", "",
+      "  save:", "    image: itzg/mc-backup", "    environment:", "      RCON_HOST: minecraft", "      BACKUP_METHOD: restic", "      RESTIC_REPOSITORY: s3:example", "",
+      "networks:", "  proxy:", "    external: true", "", "volumes:", "  games: {}", "",
+    ].join("\n");
+    // Only the spaces before a comment are not kept.
+    expect(buildCompose(load(text))).toBe(text);
+  });
+
+  it("changes only what was changed", () => {
+    const text = file(["VERSION: 1.21.1", "ONLINE_MODE: false", "WHITELIST: Steve", "LEVEL: old-world # keep"], ["    volumes:", "      - ./data:/data"]);
+    const lines = (s: string) => s.split("\n");
+    const after = lines(buildCompose(change(load(text), { onlineMode: true, difficulty: "hard", whitelistEnabled: false })));
+    expect(after.filter((l) => !lines(text).includes(l)).map((l) => l.trim())).toEqual(['ONLINE_MODE: "true"', 'DIFFICULTY: "hard"', 'ENABLE_WHITELIST: "false"']);
+    expect(lines(text).filter((l) => !after.includes(l)).map((l) => l.trim())).toEqual(["ONLINE_MODE: false", "WHITELIST: Steve"]);
+  });
+
+  it("still writes a setting that an earlier download changed and that is back to what the file had", () => {
+    const first = change(load(file(["VERSION: 1.21.1"])), { viewDistance: 16, whitelistEnabled: true });
+    const next = change(handOut(first, first), { viewDistance: 10, whitelistEnabled: false });
+    expect(buildEnvironment(next)).toMatchObject({ VIEW_DISTANCE: "10", ENABLE_WHITELIST: "false" });
+  });
+
+  it("edits list-style environments and blocks shared with an anchor", () => {
+    const list = ["services:", "  mc:", "    image: itzg/minecraft-server", "    environment:", "      - TYPE=FABRIC", "      - MOTD=Hi", "      - MAX_MEMORY=4G", ""].join("\n");
+    expect(again(list, { motd: "a=b $5", memory: 6 }).services.mc.environment).toEqual(["TYPE=FABRIC", "MOTD=a=b $$5", "EULA=TRUE", "MEMORY=6G"]);
+    const shared = ["x-env: &env", "  TYPE: FABRIC", "  PVP: true", "  MAX_MEMORY: 4G", "services:", "  a:", "    image: itzg/minecraft-server", "    environment: *env", "  b:", "    image: itzg/minecraft-server",
+      "    environment:", "      <<: *env", ""].join("\n");
+    const doc = parse(buildCompose(change(load(shared), { pvp: false })), { merge: true });
+    expect(doc.services.a.environment.PVP).toBe("false");
+    expect(doc.services.b.environment.PVP).toBe(true);
+    // The other server uses a block defined in this one.
+    const inner = ["services:", "  a:", "    image: itzg/minecraft-server", "    environment: &env", "      TYPE: FABRIC", "      PVP: true", "  b:", "    image: itzg/minecraft-server", "    environment: *env", ""].join("\n");
+    const both = parse(buildCompose(change(load(inner), { pvp: false })));
+    expect([both.services.a.environment.PVP, both.services.b.environment.PVP]).toEqual(["false", true]);
+    // Volumes without settings stay empty when the shared blocks are written out.
+    expect(buildCompose(change(load(`${inner}volumes:\n  w:\n`), { pvp: false }))).toMatch(/^ {2}w:$/m);
+    // A whole service can come from a shared block too.
+    const base = ["x-base: &base", "  image: itzg/minecraft-server", "  environment:", "    TYPE: FABRIC", "    PVP: true", "    PASS:", "  ports: ['25570:25565']", "services:", "  a: *base", "  b:", "    <<: *base", "    volumes: [./b:/data]", ""].join("\n");
+    const whole = buildCompose(change(load(base), { pvp: false, port: 26000 }));
+    expect(parse(whole, { merge: true }).services).toMatchObject({
+      a: { image: "itzg/minecraft-server", ports: ["26000:25565"], environment: { PVP: "false", PASS: null }, volumes: ["./data:/data"] },
+      b: { ports: ["25570:25565"], environment: { PVP: true } },
+    });
+    const viaMerge = base.replace("  a: *base", "  a:\n    <<: *base");
+    expect(parse(buildCompose(change(load(viaMerge), { pvp: false, port: 26000 })), { merge: true }).services).toMatchObject({
+      a: { ports: ["26000:25565"], environment: { PVP: "false", PASS: null } }, b: { ports: ["25570:25565"], environment: { PVP: true } },
+    });
+    // A limit that comes in through a merge cannot be removed, and an empty one can leave the server without any.
+    const merged = shared.replace("    environment: *env", "    environment:\n      <<: *env");
+    expect(parse(buildCompose(change(load(merged), { memory: 8 })), { merge: true }).services.a.environment).toMatchObject({ MEMORY: "8G", MAX_MEMORY: "8G" });
+  });
+
+  it("keeps the whitelist on when the file only has a list", () => {
+    expect(load(file(["WHITELIST: |", "  Steve", "  Alex"])).server).toMatchObject({ whitelistEnabled: true, whitelist: "Steve, Alex" });
+  });
+
+  it("reads the forms MODRINTH_PROJECTS can have", () => {
+    const { modRefs, warnings } = importCompose(file(['MODRINTH_PROJECTS: "lithium, y?, bluemap?:beta, pl3xmap?:Oa9ZDzZq, fabric:x:1.2.3, datapack:terralith:2.5.5, @/extras/more.txt"']));
+    expect(modRefs).toEqual([
+      { ref: "lithium", pin: null }, { ref: "y", pin: null }, { ref: "bluemap", pin: null, channel: "beta" }, { ref: "pl3xmap", pin: "Oa9ZDzZq" }, { ref: "x", pin: "1.2.3" },
+    ]);
+    expect(warnings).toContainEqual(expect.stringMatching(/datapack:terralith:2.5.5 and @\/extras\/more.txt stays in the file/));
+  });
+
+  it("changes the mods and leaves the other entries", () => {
+    const s = load(file(['MODRINTH_PROJECTS: "lithium:lithium-v, datapack:terralith"']));
+    expect(buildEnvironment({ ...s, mods: [mod("lithium"), mod("jei")] }).MODRINTH_PROJECTS).toBe("lithium:lithium-v, jei:jei-v, datapack:terralith");
+    expect(buildEnvironment({ ...s, mods: [] }).MODRINTH_PROJECTS).toBe("datapack:terralith");
+  });
+
+  it("reads what the server really runs with", () => {
+    expect(load(file(["SEED: -8913466909937400889", "DIFFICULTY: 3", "MEMORY: 2G", "MAX_MEMORY: 8G", "MOTD: costs $$5"])).server)
+      .toMatchObject({ seed: "-8913466909937400889", difficulty: "hard", memory: 8, motd: "costs $5" });
+    const none = importCompose(file([]));
+    expect(none.patch.server!.memory).toBe(1);
+    expect(none.warnings).toContainEqual(expect.stringMatching(/runs with 1 GB/));
+  });
+
+  it.each([
+    ["VERSION: ${MC:-1.21.1}", "1.21.1", /from outside \(\$\{MC:-1.21.1\}\)/],
+    ["VERSION: ${MC}", undefined, /from outside/],
+    ["VERSION: LATEST", undefined, /does not fix a Minecraft version/],
+  ])("tells when the version is not certain: %s", (line, version, doubt) => {
+    const { patch, versionDoubt } = importCompose(file([line]));
+    expect(patch.mcVersion).toBe(version);
+    expect(versionDoubt).toMatch(doubt);
+  });
+
+  it("does not let the image pick a version from the mods", () => {
+    const text = file(["VERSION: 1.21.1", "VERSION_FROM_MODRINTH_PROJECTS: true"]);
+    expect(importCompose(text)).toMatchObject({ versionDoubt: expect.stringMatching(/from its mods/), deployed: { mcVersion: "" } });
+    expect(buildEnvironment({ ...load(text), mcVersion: "1.21.1" })).not.toHaveProperty("VERSION_FROM_MODRINTH_PROJECTS");
+  });
+
+  it.each([
+    ["a folder", ["      - /srv/mc:/data:z"], "/srv/mc", "folder", false],
+    ["a named volume", ["      - world:/data"], "world", "volume", true],
+    ["an external volume", ["      - mine:/data"], "mine", "volume", false],
+    ["a bind without ./", ["      - type: bind", "        source: server", "        target: /data"], "./server", "folder", false],
+    ["a Windows path", ["      - 'C:\\mc:/data'"], "C:\\mc", "folder", false],
+    ["a variable", ["      - ${DATA:-./files}:/data"], "./files", "folder", false],
+  ])("knows where the world is: %s", (_, mounts, data, storage, byProject) => {
+    const text = file(["VERSION: 1.21.1"], ["    volumes:", ...mounts], ["volumes:", "  world: {}", "  mine:", "    external: true"]);
+    const s = load(text);
+    expect(s.deployed).toMatchObject({ data, volumeByProject: byProject });
+    expect(s.server.storage).toBe(storage);
+    expect(riskIssues(s)).toEqual([]);
+    expect(buildCompose(s)).toBe(text);
+    // Without a name in the file Docker uses the folder's, and that is part of the volume's name.
+    expect(buildCompose({ ...s, serverName: "Renamed" })).toMatch(/^name: "renamed"$/m);
+  });
+
+  it("moves the world only when the storage setting changes", () => {
+    const text = file([], ["    volumes:", "      - world:/data", "      - ./extra:/extra"], ["volumes:", "  world: {}"]);
+    expect(again(text, { storage: "folder" }).services.minecraft.volumes).toEqual(["./data:/data", "./extra:/extra"]);
+    const folder = again(file([], ["    volumes:", "      - ./data:/data"]), { storage: "volume" });
+    expect(folder).toMatchObject({ services: { minecraft: { volumes: ["mc-data:/data"] } }, volumes: { "mc-data": {} } });
+    // A world in a volume without a name is copied to ./data, see the update steps.
+    expect(again(file([])).services.minecraft.volumes).toEqual(["./data:/data"]);
+  });
+
+  it.each([
+    ["127.0.0.1:25570:25565", 25570, "127.0.0.1:26000:25565"],
+    ["[::1]:25570:25565/tcp", 25570, "[::1]:26000:25565/tcp"],
+    ["${PORT:-25570}:25565", 25570, "26000:25565"],
+    ["${IP:-10.0.0.1}:${PORT:-25570}:25565", 25570, "${IP:-10.0.0.1}:26000:25565"],
+    ["25565", 25565, "26000:25565"],
+  ])("reads and changes the port in %s", (port, read, changed) => {
+    const text = file([], ["    ports:", `      - "${port}"`]);
+    expect(load(text).server.port).toBe(read);
+    expect(again(text).services.minecraft.ports).toEqual([port]);
+    expect(again(text, { port: 26000 }).services.minecraft.ports).toEqual([changed]);
+  });
+
+  it("handles ports that are elsewhere", () => {
+    const inside = file(["SERVER_PORT: 25570"], ["    ports:", "      - target: 25570", "        published: 25571", "        host_ip: 127.0.0.1"]);
+    expect(load(inside).server.port).toBe(25571);
+    expect(again(inside, { port: 3 }).services.minecraft.ports).toEqual([{ target: 25570, published: "3", host_ip: "127.0.0.1" }]);
+    const host = file(["SERVER_PORT: 25570"], ["    network_mode: host"]);
+    expect(load(host).server.port).toBe(25570);
+    expect(again(host, { port: 3 }).services.minecraft).toMatchObject({ environment: { SERVER_PORT: "3" } });
+    expect(again(host, { port: 3 }).services.minecraft).not.toHaveProperty("ports");
+    const range = file([], ["    ports:", "      - 25560-25569:25560-25569"]);
+    expect(load(range).server.port).toBe(25565);
+    const unread = importCompose(file([], ["    ports:", "      - ${PORT}:25565"]));
+    expect(unread.warnings).toContainEqual(expect.stringContaining("the game port (${PORT})"));
+    const closed = importCompose(file([]));
+    expect(closed.warnings.join()).not.toMatch(/undefined/);
+    expect(importCompose(file(["MEMORY: 2G"])).warnings).toEqual([expect.stringMatching(/does not open the game port/)]);
+  });
+
+  it("opens the ports of new mods, and leaves those of the mods in the file", () => {
+    const s = load(file(['MODRINTH_PROJECTS: "simple-voice-chat:simple-voice-chat-v"'], ["    ports:", "      - 25565:25565", "      - 24460:24454/udp"]));
+    const next = { ...s, mods: [mod("simple-voice-chat"), mod("bluemap")] };
+    expect(parse(buildCompose(next)).services.minecraft.ports).toEqual(["25565:25565", "24460:24454/udp", "8100:8100/tcp"]);
+    expect(extraPorts(next).map((p) => hostPort(p.port))).toEqual(["24460/udp", "8100/tcp"]);
+  });
+
+  it("changes the image only for a version that needs another Java", () => {
+    const image = (tag: string, from: string, to: string) => {
+      const text = file([`VERSION: ${from}`]).replace("itzg/minecraft-server", `itzg/minecraft-server${tag}`);
+      return parse(buildCompose({ ...load(text), mcVersion: to })).services.minecraft.image;
+    };
+    expect(image(":java21-alpine", "1.21.1", "26.1")).toBe("itzg/minecraft-server:java25-alpine");
+    expect(image(":java25", "1.21.1", "1.21.1")).toBe("itzg/minecraft-server:java25");
+    expect(image("", "1.21.1", "1.21.4")).toBe("itzg/minecraft-server");
+    expect(image("", "1.21.1", "1.20.1")).toBe("itzg/minecraft-server:java17");
+    expect(image(":java21@sha256:abc", "1.21.1", "26.1")).toBe("itzg/minecraft-server:java21@sha256:abc");
+  });
+
+  it("adds, changes and removes backups without touching the rest", () => {
+    const base = ["    ports:", "      - 25565:25565", "    volumes:", "      - type: bind", "        source: ./data", "        target: /data", "      - /ssd/world:/data/world:z", "      - ./extra:/extra"];
+    const text = file(["RCON_PASSWORD: ${RCON}"], [...base, "    networks: [proxy]"], ["networks:", "  proxy: {}"]);
+    const { backups } = parse(buildCompose({ ...change(load(text), { backups: true }), rconPassword: "generated" })).services;
+    expect(backups).toMatchObject({
+      network_mode: "service:minecraft", depends_on: { minecraft: { condition: "service_healthy" } },
+      environment: { RCON_HOST: "localhost", RCON_PASSWORD: "${RCON}" },
+      volumes: [{ type: "bind", source: "./data", target: "/data", read_only: "true" }, "/ssd/world:/data/world:ro,z", "./backups:/backups"],
+    });
+
+    const had = file([], base, ["  save:", "    image: itzg/mc-backup", "    environment:", "      BACKUP_METHOD: restic", "      BACKUP_INTERVAL: 2h", "  site:", "    image: nginx", "    depends_on: [save]"]);
+    expect(load(had).server).toMatchObject({ backups: true, backupInterval: "2h" });
+    expect(again(had, { backupInterval: "6h" }).services.save.environment).toEqual({ BACKUP_METHOD: "restic", BACKUP_INTERVAL: "6h" });
+    expect(Object.keys(again(had, { backups: false }).services)).toEqual(["minecraft", "site"]);
+    expect(again(had, { backups: false }).services.site).toEqual({ image: "nginx" });
+  });
+
+  it("says what it cannot see or read", () => {
+    const { warnings } = importCompose(file(["MEMORY: 75%", "PVP: ${PVP}", "MODS: https://example.com/a.jar"], ["    env_file: .env.mc", "    ports: [25565:25565]"]));
+    expect(warnings).toEqual([
+      expect.stringMatching(/env_file/),
+      expect.stringMatching(/What comes from MODS stays/),
+      expect.stringMatching(/PVP \(\$\{PVP\}\) and MEMORY \(75%\)/),
+    ]);
+  });
+
+  it.each([["empty", ["    ports:", "    volumes:"]], ["a lone value", ["    ports: 25565:25565", "    volumes: ./data:/data"]]])("does not trip over ports and volumes that are %s", (_, rest) => {
+    const s = change(load(file([], rest)), { port: 26000, storage: "volume" });
+    expect(parse(buildCompose(s)).services.minecraft).toMatchObject({ ports: [expect.stringContaining("26000:25565")], volumes: ["mc-data:/data"] });
+  });
+
+  it("uses only the settings of a file for another image", () => {
+    const text = ["services:", "  server:", "    image: other/minecraft", "    environment:", "      - TYPE=PAPER", "      - MEMORY=3072M"].join("\n");
+    const { patch, deployed, warnings } = importCompose(text);
+    expect(patch).toMatchObject({ carried: null, server: { memory: 3 } });
+    expect(deployed).toBeNull();
+    expect(warnings).toEqual([expect.stringMatching(/cannot be updated here/), expect.stringMatching(/server type is PAPER/)]);
+  });
+
+  it("takes the last mods away with an empty list", () => {
+    const s = load(file(["MODRINTH_PROJECTS: lithium:lithium-v"]));
+    expect(buildEnvironment({ ...s, mods: [] }).MODRINTH_PROJECTS).toBe("");
+    // Added and downloaded here, and removed again.
+    const plain = load(file([]));
+    expect(buildEnvironment(plain)).not.toHaveProperty("MODRINTH_PROJECTS");
+    const added = { ...plain, mods: [mod("lithium")] };
+    expect(buildEnvironment({ ...handOut(added, added), mods: [] }).MODRINTH_PROJECTS).toBe("");
+  });
+
+  it.each([
+    ["short", ["      - world:/data:ro,z", "      - ./b:/backups"], ["./data:/data:ro,z", "./b:/backups"]],
+    ["long", ["      - type: volume", "        source: world", "        target: /data", "        read_only: true"], ["./data:/data:ro"]],
+  ])("moves the backups along with the world: %s form", (_, theirs, expected) => {
+    const text = file([], ["    volumes: [world:/data]"], ["  save:", "    image: itzg/mc-backup", "    volumes:", ...theirs, "volumes:", "  world: {}"]);
+    expect(again(text, { storage: "folder" }).services.save.volumes).toEqual(expected);
+    expect(again(text, { motd: "x" }).services.save.volumes).toEqual(parse(text).services.save.volumes);
+  });
+
+  it.each([
+    ["a slash at the end", ["      - ./data:/data"], ["      - ./data/:/data:ro"]],
+    ["a variable in the long form", ["      - ${DATA:-./data}:/data:z"], ["      - type: bind", '        source: "${DATA:-./data}"', "        target: /data", "        read_only: true"]],
+  ])("sees that backups save the same world: %s", (_, world, saved) => {
+    const s = load(file([], ["    volumes:", ...world], ["  save:", "    image: itzg/mc-backup", "    volumes:", ...saved]));
+    const moved = change(s, { storage: "volume" });
+    expect(parse(buildCompose(moved)).services.save.volumes).toEqual(["mc-data:/data:ro"]);
+    expect(riskIssues(moved)).toHaveLength(1);
+  });
+
+  it("handles more than one backup service, and says when one saves another place", () => {
+    const two = file([], ["    volumes: [world:/data]"], [
+      "  one: &one", "    image: itzg/mc-backup", "    volumes: [world:/data:ro]", "  two:", "    <<: *one", "  site:", "    image: nginx", "    depends_on: [one, two]", "volumes:", "  world: {}",
+    ]);
+    const { services } = parse(buildCompose(change(load(two), { storage: "folder" })), { merge: true });
+    expect([services.one.volumes, services.two.volumes]).toEqual([["./data:/data:ro"], ["./data:/data:ro"]]);
+    expect(Object.keys(again(two, { backups: false }).services)).toEqual(["minecraft", "site"]);
+    const other = load(file([], ["    volumes: [./data:/data]"], ["  save:", "    image: itzg/mc-backup", "    volumes: [/srv/mc/data:/data:ro]"]));
+    const messages = (s: BuilderState) => riskIssues(s).map((i) => i.message).filter((m) => m.includes("cannot tell"));
+    expect(messages(other)).toEqual([]);
+    expect(messages(change(other, { storage: "volume" }))).toEqual([expect.stringMatching(/whether save in your file saves this world. Once the world is in mc-data/)]);
+    expect(messages(change(other, { storage: "volume", backups: false }))).toEqual([]);
+  });
+
+  it("names the server in a warning also when the file has no name", () => {
+    const s = { ...load(file(["VERSION: 1.21.1"], ["    volumes: [world:/data]"], ["volumes:", "  world: {}"])), mcVersion: "26.1" };
+    const renamed = { ...handOut(s, s), serverName: "family" };
+    expect(riskIssues(renamed).map((i) => i.message).join()).toMatch(/belongs to the name “my-server”/);
+  });
+
+  it("lets backups find the server on another port and network", () => {
+    const backups = (env: string[], rest: string[]) => again(file(env, rest), { backups: true }).services.backups;
+    expect(backups(["SERVER_PORT: 25570"], ["    network_mode: host"])).toMatchObject({ network_mode: "host", environment: { RCON_HOST: "localhost", SERVER_PORT: "25570" } });
+    expect(backups([], ["    network_mode: service:vpn"])).toMatchObject({ network_mode: "service:vpn", environment: { RCON_HOST: "localhost" } });
+    expect(backups([], ["    network_mode: bridge"])).toMatchObject({ network_mode: "service:minecraft" });
+    const merged = ["x-base: &base", "  network_mode: host", "services:", "  mc:", "    <<: *base", "    image: itzg/minecraft-server", "    environment:", "      TYPE: FABRIC", ""].join("\n");
+    expect(parse(buildCompose(change(load(merged), { backups: true })), { merge: true }).services.backups).toMatchObject({ network_mode: "host", environment: { RCON_HOST: "localhost" } });
+    // The file's own backup service follows a port that changes here.
+    const had = file(["SERVER_PORT: 25570"], ["    network_mode: host"], ["  save:", "    image: itzg/mc-backup", "    environment:", "      SERVER_PORT: 25570"]);
+    expect(again(had, { port: 25580 }).services).toMatchObject({ minecraft: { environment: { SERVER_PORT: "25580" } }, save: { environment: { SERVER_PORT: "25580" } } });
+  });
+
+  it("gives new backups the password file the server uses", () => {
+    const secret = file(["RCON_PASSWORD_FILE: /run/secrets/rcon"], ["    secrets: [other, rcon]"], ["secrets:", "  rcon:", "    file: ./rcon.txt", "  other:", "    file: ./o.txt"]);
+    const { minecraft, backups } = parse(buildCompose({ ...change(load(secret), { backups: true }), rconPassword: "generated" })).services;
+    expect(minecraft.environment).not.toHaveProperty("RCON_PASSWORD");
+    expect(backups).toMatchObject({ secrets: ["rcon"], environment: { RCON_PASSWORD_FILE: "/run/secrets/rcon" } });
+    expect(backups.environment).not.toHaveProperty("RCON_PASSWORD");
+    const mounted = file(["RCON_PASSWORD_FILE: /etc/mc/rcon"], ["    volumes: [./data:/data, ./conf:/etc/mc, ./extra:/extra]"]);
+    expect(again(mounted, { backups: true }).services.backups.volumes).toEqual(["./data:/data:ro", "./conf:/etc/mc:ro", "./backups:/backups"]);
+  });
+
+  it("keeps variables in text and lists that are edited", () => {
+    const text = file(['OPS: "${OPS}"', 'WHITELIST: "${WL:-Steve, Alex}, Kim"', 'MOTD: "Pay $$5, ${NAME}"', 'TZ: "${TZ}"', 'ICON: "${ICON}"']);
+    const s = load(text);
+    expect(s.server).toMatchObject({ ops: "${OPS}", whitelist: "${WL:-Steve, Alex}, Kim", motd: "Pay $5, ${NAME}" });
+    const next = change(s, { ops: `${s.server.ops}, Bob`, whitelist: `${s.server.whitelist}\nBob`, motd: "Pay $6, ${NAME} ${OTHER}", backups: true });
+    const { minecraft, backups } = parse(buildCompose(next)).services;
+    expect(minecraft.environment).toMatchObject({ OPS: "${OPS},Bob", WHITELIST: "${WL:-Steve, Alex},Kim,Bob", MOTD: "Pay $$6, ${NAME} $${OTHER}", TZ: "${TZ}" });
+    expect(backups.environment.TZ).toBe("${TZ}");
+    // Another server does not have those variables.
+    expect(asNewServer(next).server).toMatchObject({ ops: "Bob", whitelist: "Kim, Bob", motd: "Pay $6,", timezone: "", iconUrl: "" });
+  });
+
+  it("does not take a variable with a list apart", () => {
+    const text = file(['MODRINTH_PROJECTS: "${MODS:-fabric-api, lithium}, jei:jei-v"'], ["    volumes:", "      - ./data:/data"]);
+    expect(importCompose(text).modRefs).toEqual([{ ref: "jei", pin: "jei-v" }]);
+    const s = { ...load(text), mods: [mod("jei")] };
+    expect(buildCompose(s)).toBe(text);
+    expect(buildEnvironment({ ...s, mods: [mod("jei"), mod("waystones")] }).MODRINTH_PROJECTS).toBe("jei:jei-v, waystones:waystones-v, ${MODS:-fabric-api, lithium}");
+  });
+
+  it("opens the server for everyone when the list is in a file", () => {
+    const text = file(["WHITELIST_FILE: /extras/wl.json"]);
+    expect(load(text).server.whitelistEnabled).toBe(true);
+    const { environment } = again(text, { whitelistEnabled: false }).services.minecraft;
+    expect(environment).toMatchObject({ ENABLE_WHITELIST: "false" });
+    expect(environment).not.toHaveProperty("WHITELIST_FILE");
+  });
+
+  it.each([
+    ["itzg/minecraft-server:${TAG:-java21}", "26.1", "java25"],
+    ["itzg/minecraft-server:java21@sha256:abc", "26.1", "java25"],
+    ["itzg/minecraft-server:2025.6.0", "26.1", "java25"],
+    ["itzg/minecraft-server:2025.6.0", "1.21.4", null],
+    ["itzg/minecraft-server:java25@sha256:abc", "26.1", null],
+    ["itzg/minecraft-server:2025.6.0-java21", "26.1", null],
+    ["itzg/minecraft-server", "26.1", null],
+  ])("says when it cannot give %s the Java for %s", (image, mcVersion, tag) => {
+    const text = file(["VERSION: 1.21.1"]).replace("itzg/minecraft-server", () => image);
+    const messages = riskIssues({ ...load(text), mcVersion }).map((i) => i.message).filter((m) => m.includes("another Java"));
+    expect(messages).toEqual(tag ? [expect.stringContaining(`${image}, and`)] : []);
+    if (tag) expect(messages[0]).toContain(`itzg/minecraft-server:${tag}`);
+  });
+
+  it("writes automatic memory over a variable that could not be read", () => {
+    const s = load(file(["MEMORY: ${MEM}"]));
+    expect(s.carried!.memory).toBe("${MEM}");
+    expect(buildCompose(s)).toContain("${MEM}");
+    expect(buildEnvironment({ ...s, auto: { ...s.auto, memory: true } }).MEMORY).toBe("4G");
+  });
+
+  it("keeps the comments of list entries that change", () => {
+    const text = [
+      "services:", "  mc:", "    image: itzg/minecraft-server", "    ports:", "      - 8100:8100", "      # 25565 is taken", '      - "25570:25565" # the router forwards this',
+      "    volumes:", "      - ./extra:/extra", "      # on the fast disk", "      - ./data:/data # big", "    environment:", "      - TYPE=FABRIC", "      # Java needs 2 GB more", "      - MEMORY=4G # was 6G", "",
+    ].join("\n");
+    const out = buildCompose(change(load(text), { port: 25580, memory: 6, storage: "volume" }));
+    for (const line of ["# 25565 is taken", '- "25580:25565" # the router forwards this', "# on the fast disk", '- "mc-data:/data" # big', "# Java needs 2 GB more", '- "MEMORY=6G" # was 6G']) expect(out).toContain(line);
   });
 
   it("fails clearly on files without services", () => {
     expect(() => importCompose("version: '3'")).toThrow(/No services/);
+    expect(() => importCompose("services: [")).toThrow();
+    expect(() => importCompose("just text")).toThrow(/No services/);
   });
 });

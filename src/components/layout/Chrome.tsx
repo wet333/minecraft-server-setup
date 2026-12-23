@@ -1,8 +1,10 @@
-import { ArrowLeft, ArrowRight, Boxes, FileCode2, UserCheck, Users } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, Boxes, FileArchive, FileCode2, Loader2, UserCheck, Users } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { APP_NAME, CONTACT_EMAIL, ISSUES_URL, REPO_URL } from "../../lib/brand";
 import { LEGAL_NOTICE, MODRINTH_URL, STEPS } from "../../lib/content";
+import { plural } from "../../lib/text";
+import type { Busy } from "../steps/ExportStep";
 import { buttonClass, cx, useClearPreviewOn } from "../ui/core";
 import { ModIcon, Slot } from "../ui/slot";
 import { modStatusText, slotBadge, type PanelTab } from "./InventoryPanel";
@@ -43,25 +45,31 @@ export function StepNav({ builder }: { builder: Builder }) {
   );
 }
 
+/** The slots go away when the inventory opens beside them, so focus moves here first. */
+const DOCK_INVENTORY = "dock-inventory";
+
 /**
  * Fixed bar at the bottom of every screen, like the game's hotbar: your mods at a glance,
  * the inventory and compose file on demand, and the way forward.
  */
-export function Dock({ builder, panel, onPanel, onOpenMod }: {
+export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, onShowGuide }: {
   builder: Builder;
+  busy: Busy;
+  onDownloadKit: () => void;
+  onShowGuide: () => void;
   panel: PanelTab | null;
   onPanel: (tab: PanelTab | null) => void;
   onOpenMod: (id: string) => void;
 }) {
-  const { state, actions, players, vanillaOk, serverProjects } = builder;
+  const { state, actions, friends, kit, vanillaOk } = builder;
   useClearPreviewOn(state.tab);
   const wide = useMediaQuery("(min-width: 1024px)");
   const medium = useMediaQuery("(min-width: 640px)");
-  const phone = useMediaQuery("(min-width: 360px)");
-  // Leave room for the two panel buttons and "Next" on a 320px phone.
-  const visible = wide ? 9 : medium ? 5 : phone ? 2 : 1;
-  const shown = state.mods.slice(0, visible);
+  // On a phone the button with the number of mods does it; with the inventory open the slots would be there twice.
+  const slots = medium && !(wide && panel === "inventory");
+  const shown = state.mods.slice(0, wide ? 9 : 5);
   const hidden = state.mods.length - shown.length;
+  const leftOut = state.mods.filter((m) => m.status === "incompatible" || m.status === "error").length;
   const index = STEPS.findIndex((s) => s.id === state.tab);
   const next = STEPS[index + 1];
   const toggle = (tab: PanelTab) => onPanel(panel === tab ? null : tab);
@@ -69,7 +77,7 @@ export function Dock({ builder, panel, onPanel, onOpenMod }: {
   return (
     <div role="region" aria-label="Dock: your mods and the next step" className="fixed inset-x-0 bottom-0 z-30 h-[var(--dock-h)] border-t-2 border-line bg-chrome/95 backdrop-blur-md">
       <div className="mx-auto flex h-full max-w-[1320px] items-center gap-2 px-3 sm:gap-3 sm:px-6">
-        <ul aria-label="Picked mods" className="flex min-w-0 items-center gap-1 overflow-hidden py-1.5 pr-1.5">
+        {slots && <ul aria-label="Picked mods" className="flex min-w-0 items-center gap-1 overflow-hidden py-1.5 pr-1.5">
           {shown.map((m) => (
             <li key={m.projectId}>
               <Slot
@@ -78,15 +86,15 @@ export function Dock({ builder, panel, onPanel, onOpenMod }: {
                 aria-label={`${m.title}: ${modStatusText(m, state.mcVersion)}. Open details`}
                 title={m.title}
                 onClick={() => onOpenMod(m.projectId)}
-                className={cx("h-10 w-10", m.status === "incompatible" && "opacity-50 grayscale")}
+                className="h-10 w-10"
               >
-                <ModIcon url={m.iconUrl} />
+                <ModIcon url={m.iconUrl} className={m.status === "incompatible" ? "opacity-50 grayscale" : undefined} />
               </Slot>
             </li>
           ))}
           {hidden > 0 && (
             <li>
-              <Slot size="sm" aria-label={`${hidden} more mods. Open inventory`} onClick={() => onPanel("inventory")} className="h-10 w-10">
+              <Slot size="sm" aria-label={`${hidden} more mods. Open inventory`} onClick={() => (document.getElementById(DOCK_INVENTORY)?.focus(), onPanel("inventory"))} className="h-10 w-10">
                 <span className="font-mono text-xs font-semibold text-muted">+{hidden}</span>
               </Slot>
             </li>
@@ -98,28 +106,29 @@ export function Dock({ builder, panel, onPanel, onOpenMod }: {
               </Slot>
             </li>
           )}
-        </ul>
+        </ul>}
 
-        <p className="hidden min-w-0 leading-tight md:block">
-          <span className="block truncate text-sm font-semibold">
-            {state.mods.length} mod{state.mods.length === 1 ? "" : "s"} · {serverProjects.length} on server
+        <button
+          id={DOCK_INVENTORY}
+          type="button"
+          aria-pressed={panel === "inventory"}
+          aria-label={`Inventory: ${plural(state.mods.length, "mod")}${leftOut ? `, ${leftOut} left out` : ""}. ${vanillaOk ? "Plain Minecraft can join" : `Players need ${friends.needed.length}`}`}
+          onClick={() => toggle("inventory")}
+          className={cx("pixel flex h-11 min-w-0 items-center gap-2.5 px-2.5 text-left leading-tight transition hover:bg-hover", panel === "inventory" && "bg-hover")}
+        >
+          <Boxes aria-hidden className={cx("h-4 w-4 shrink-0", panel === "inventory" ? "text-copper-ink" : "text-muted")} />
+          <span className="min-w-0">
+            <span className="block truncate text-sm font-semibold">
+              {plural(state.mods.length, "mod")}{leftOut > 0 && <span className="text-gold">, {leftOut} left out</span>}
+            </span>
+            <span className={cx("hidden items-center gap-1 truncate text-xs md:flex", vanillaOk ? "text-emerald" : "text-teal")}>
+              {vanillaOk ? <UserCheck aria-hidden className="h-3.5 w-3.5" /> : <Users aria-hidden className="h-3.5 w-3.5" />}
+              {vanillaOk ? "Plain Minecraft can join" : `Players need ${friends.needed.length}`}
+            </span>
           </span>
-          <span className={cx("flex items-center gap-1 truncate text-xs", vanillaOk ? "text-emerald" : "text-teal")}>
-            {vanillaOk ? <UserCheck aria-hidden className="h-3.5 w-3.5" /> : <Users aria-hidden className="h-3.5 w-3.5" />}
-            {vanillaOk ? "Plain Minecraft can join" : `Players need ${players.length}`}
-          </span>
-        </p>
+        </button>
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            aria-pressed={panel === "inventory"}
-            onClick={() => toggle("inventory")}
-            className={buttonClass("ghost", "md", cx("px-3", panel === "inventory" && "bg-hover text-ink"))}
-          >
-            <Boxes aria-hidden className="h-4 w-4" />
-            <span className="sr-only sm:not-sr-only">Inventory</span>
-          </button>
           <button
             type="button"
             aria-pressed={panel === "compose"}
@@ -134,6 +143,15 @@ export function Dock({ builder, panel, onPanel, onOpenMod }: {
               <span className="hidden sm:inline">Next:</span> {next.label} <ArrowRight aria-hidden className="h-4 w-4" />
             </button>
           )}
+          {/* On wide screens the kit card has this button, next to the EULA. */}
+          {!next && !wide && (kit === "current" ? (
+            <button type="button" onClick={onShowGuide} className={buttonClass("primary", "md", "ml-1")}><BookOpen aria-hidden className="h-4 w-4" /> Show the steps</button>
+          ) : (
+            <button type="button" onClick={onDownloadKit} disabled={!!busy} className={buttonClass("primary", "md", "ml-1")}>
+              {busy?.kind === "kit" ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> : <FileArchive aria-hidden className="h-4 w-4" />}
+              <span aria-live="polite">{busy?.kind === "kit" ? busy.label.replace("Downloading mods", "Mods") : "Download kit"}</span>
+            </button>
+          ))}
         </div>
       </div>
     </div>

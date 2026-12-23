@@ -1,7 +1,7 @@
 # MCServerSetup
 
-Docker Compose builder for modded Fabric servers. Pick a Minecraft version, add mods from Modrinth, tune a few
-settings and download a ready-to-run kit for the [`itzg/minecraft-server`](https://docker-minecraft-server.readthedocs.io/)
+Docker Compose builder for modded Fabric servers. Pick a Minecraft version, add mods from Modrinth, answer a few
+questions and download a ready-to-run kit for the [`itzg/minecraft-server`](https://docker-minecraft-server.readthedocs.io/)
 image, plus a folder of mods your friends paste into Minecraft to join.
 
 ## What it does for you
@@ -14,15 +14,22 @@ image, plus a folder of mods your friends paste into Minecraft to join.
 - **Finds mods fast**: search Modrinth filtered to Fabric and your version, narrow by category (world gen,
   optimization, magic…), add a server-side performance pack in one click.
 - **Sorts mods by side**: client-only mods stay off the server and go into the players' mods folder; mods players need are
-  flagged; Modrinth's side data can be overridden per mod.
+  flagged; Modrinth's side data can be overridden per mod. Mods that friends can join without but want, such as voice
+  chat or JEI, go in their folder as recommended.
 - **Exports a kit** (`<name>-server.zip`): `docker-compose.yml`, a README with steps for Windows, macOS, Linux and
   NAS/Portainer, and a `players/` folder: the jars friends copy into their Minecraft `mods` folder, downloaded from
   Modrinth and checked against its SHA-1, plus `HOW-TO-INSTALL.txt` (Fabric installer, folder per OS, other launchers).
 - **Safe production defaults**: explicit EULA acceptance, `restart: unless-stopped`, a 2-minute stop grace period so the
   world saves, Aikar's GC flags, RCON never published, enforced whitelist, optional `itzg/mc-backup` sidecar, extra
   ports for mods that need them (voice chat, web maps).
-- **Picks up where you left off**: autosave in the browser, share links (`#setup=…`), and import of an existing
-  `docker-compose.yml`.
+- **Goes on until your friends are in**: steps to start the server, join it and let friends in (same Wi-Fi, a tunnel or
+  an open port), with ticks that are saved and an invite to paste in your chat.
+- **Fills in what it can**: memory follows your mods and players, and the storage follows where the server runs, until
+  you change them.
+- **Picks up where you left off**: autosave in the browser and share links (`#setup=…`).
+- **Works with the server you already have**: import its `docker-compose.yml` and get the same file back with only your
+  changes in it. Mod builds, world, ports, other services and comments stay. Changes that could cost the world are
+  flagged, updates are shown before they are applied, and the steps to replace the file are included.
 
 ## Develop
 
@@ -65,7 +72,12 @@ Set at build time (e.g. in `.env.production` or your host's build settings):
 | `src/lib/compose.ts` | Builder state → `itzg/minecraft-server` environment and YAML |
 | `src/lib/modrinth.ts` | Modrinth/Fabric API client: retries on 429/5xx, session cache, dependency walk |
 | `src/lib/kit.ts`, `guide.ts` | Zip kit, players' mods folder and install steps, README and in-app run guide |
-| `src/lib/importCompose.ts`, `share.ts` | Import an existing compose file; share links |
+| `src/lib/sides.ts` | Which mods go on the server, to the players or both |
+| `src/lib/settings.ts` | Summaries, advice and checks for the Server step |
+| `src/lib/composeFile.ts`, `importCompose.ts`, `importMods.ts` | Read an existing compose file and look up its mods |
+| `src/lib/editCompose.ts` | Write an imported file back with only the changes made here |
+| `src/lib/existing.ts`, `updates.ts` | Risks for a server that already runs, steps to update it, newer mod builds |
+| `src/lib/share.ts` | Share links |
 | `src/hooks/useBuilder.ts` | App state, mod resolution, validation |
 | `src/components/` | `ui/` atoms, `layout/` chrome, `steps/` one per step, `dialogs/` |
 | `DESIGN.md` | Design system: tokens, type, signature element, decisions |

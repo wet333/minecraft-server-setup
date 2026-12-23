@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { ResolvedDependency, SideSupport } from "./modrinth";
+import { detectOs } from "./download";
+import type { ProjectSummary, ResolvedDependency, SideSupport } from "./modrinth";
 
 export type ModStatus = "pending" | "loading" | "ok" | "incompatible" | "error";
 
@@ -21,14 +22,20 @@ export interface SelectedMod {
   versionId: string | null;
   versionNumber: string | null;
   versionType: string | null;
+  /** When the build came out (ISO date), to tell an update from an older build. */
+  published?: string | null;
   /** Required dependencies, transitive ones included, each pinned to a version. */
   requiredDeps: ResolvedDependency[];
+  /** The build the user last updated to; it comes back when its Minecraft version does. */
+  kept?: ModBuild;
 }
 
 export type GameMode = "survival" | "creative" | "adventure" | "spectator";
 export type Difficulty = "peaceful" | "easy" | "normal" | "hard";
 export type LevelType = "minecraft:normal" | "minecraft:flat" | "minecraft:large_biomes" | "minecraft:amplified";
 export type Storage = "folder" | "volume";
+/** The computer that runs the server. */
+export type Host = "windows" | "mac" | "linux" | "nas";
 
 export interface ServerConfig {
   motd: string;
@@ -62,6 +69,65 @@ export interface ServerConfig {
   backupKeepDays: number;
 }
 
+/** A server that already exists, as far as its compose file tells. */
+interface KnownServer {
+  /** Compose service that runs Minecraft. */
+  service: string;
+  /** Compose project name, or null when the file had none and Docker uses the folder's name. */
+  project: string | null;
+  /** What is mounted at /data, where the world lives; null when nothing was. */
+  data: string | null;
+  /** More places that hold part of the world, e.g. a disk mounted at /data/world. */
+  alsoAt: string[];
+  /** Docker finds the volume by the project's name, so renaming the project loses it. */
+  volumeByProject: boolean;
+  /** "" when the file did not fix one. */
+  mcVersion: string;
+}
+
+/** The file a setup was imported from. New files are this one with only the changes made here. */
+export interface Carried extends KnownServer {
+  source: string;
+  /** The server name right after the import; while it stays the same, so does `project`. */
+  serverName: string;
+  /** The settings as they are in the file. */
+  server: ServerConfig;
+  /** The memory limit as written, when it is not a number of gigabytes. */
+  memory: string | null;
+}
+
+/** The server that runs, or the file for it. A new file is compared with it to spot changes that hurt its world. */
+export interface Deployed extends KnownServer {
+  imported: boolean;
+  /** Variables its files have set. The image keeps the last value of a variable that disappears, so these are always written. */
+  keys: string[];
+  /** Picked mods it runs, with their exact builds, so that looking at another version and coming back changes nothing. */
+  mods: { id: string; title: string; build: ModBuild }[];
+  /** Players its file let in or made operators. The server keeps them until a command takes them off. */
+  whitelist?: string[];
+  ops?: string[];
+  /** Exact builds in the players' folder for this file. */
+  friends?: string[];
+  /** Where its backups go; null while it makes none. Missing in older saves, which only knew ./backups. */
+  backups?: string | null;
+  /** Fingerprint of the file. */
+  print?: string;
+  /** For a file that waits: earlier ones that nobody confirmed either, and that the server could be running. */
+  before?: Deployed[];
+}
+
+/** What a lookup fills in on a picked mod. */
+export type ModBuild = Pick<SelectedMod, "status" | "resolvedFor" | "versionId" | "versionNumber" | "versionType" | "published" | "requiredDeps">;
+
+export const buildOf = ({ status, resolvedFor, versionId, versionNumber, versionType, published, requiredDeps }: SelectedMod): ModBuild =>
+  ({ status, resolvedFor, versionId, versionNumber, versionType, published, requiredDeps });
+
+export interface FriendsHave {
+  /** Exact builds in their mods folder. */
+  mods: string[];
+  version: string;
+}
+
 export type TabId = "version" | "mods" | "server" | "export";
 
 export interface BuilderState {
@@ -71,12 +137,28 @@ export interface BuilderState {
   mods: SelectedMod[];
   server: ServerConfig;
   serverName: string;
+  /** Null until someone says it, or when it cannot be guessed. */
+  host: Host | null;
+  /** `host` is only what this device looks like. */
+  hostGuessed: boolean;
+  /** Settings that this page still decides: memory by the mods and players, storage by the host. */
+  auto: { memory: boolean; storage: boolean };
   /** Fabric loader pinned on the server and named in the players' install steps; "" until fetched. */
   loaderVersion: string;
   /** The user's own acceptance of the Minecraft EULA; never carried in share links. */
   eulaAccepted: boolean;
   /** Shared by the server and the backup service; never carried in share links. */
   rconPassword: string;
+  carried: Carried | null;
+  deployed: Deployed | null;
+  /** A file that left the app with changes the running server should not get unprepared; until the user says it runs, `deployed` still does. */
+  pending: Deployed | null;
+  /** Fingerprint of the last kit that was downloaded, to tell whether the setup changed since. */
+  handed: string | null;
+  /** What friends play with, as far as this page knows: it moves on when the step that tells them is ticked. */
+  friendsHave: FriendsHave | null;
+  /** Steps of the run guide that were ticked, so it survives a restart to install Docker. */
+  guideDone: string[];
 }
 
 // Vanilla server.properties defaults; the compose only emits values that differ.
@@ -131,10 +213,60 @@ export const DEFAULT_STATE: BuilderState = {
   mods: [],
   server: DEFAULT_SERVER,
   serverName: "my-server",
+  host: null,
+  hostGuessed: false,
+  auto: { memory: false, storage: false },
   loaderVersion: "",
   eulaAccepted: false,
   rconPassword: "",
+  carried: null,
+  deployed: null,
+  pending: null,
+  handed: null,
+  friendsHave: null,
+  guideDone: [],
 };
+
+/** Docker on Windows is slow with folders and can damage a world in one; stacks on a NAS break on relative paths. */
+export const storageFor = (host: Host | null): Storage => (host === "windows" || host === "nas" ? "volume" : "folder");
+
+/** Says where the server runs. The storage follows only while nobody chose it and no server has a world yet. */
+export function withHost(s: BuilderState, host: Host | null, guessed = false): BuilderState {
+  const follows = s.auto.storage && !s.deployed && !s.carried;
+  return { ...s, host, hostGuessed: guessed && host !== null, server: follows ? { ...s.server, storage: storageFor(host) } : s.server };
+}
+
+/** How many people a new server is for; the size of a group of friends. */
+export const NEW_MAX_PLAYERS = 10;
+
+/**
+ * A setup for a new server. Its values are not in DEFAULT_SERVER because saved setups and share
+ * links leave out what equals that, so changing it would change servers that already exist.
+ */
+export const newSetup = (): BuilderState =>
+  withHost(
+    { ...DEFAULT_STATE, server: { ...DEFAULT_SERVER, maxPlayers: NEW_MAX_PLAYERS, memory: 3 }, auto: { memory: true, storage: true } },
+    detectOs(), true,
+  );
+
+/** A picked mod whose version still has to be looked up. */
+export function newMod(p: Pick<ProjectSummary, "slug" | "title" | "icon_url" | "client_side" | "server_side" | "description"> & { id: string }): SelectedMod {
+  return {
+    projectId: p.id,
+    slug: p.slug,
+    title: p.title,
+    description: p.description ?? "",
+    iconUrl: p.icon_url,
+    clientSide: p.client_side,
+    serverSide: p.server_side,
+    status: "pending",
+    resolvedFor: null,
+    versionId: null,
+    versionNumber: null,
+    versionType: null,
+    requiredDeps: [],
+  };
+}
 
 export function randomPassword(length = 24): string {
   const alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -144,6 +276,8 @@ export function randomPassword(length = 24): string {
 
 const STORAGE_KEY = "composter:v1";
 const LEGACY_STORAGE_KEY = "mc-compose-builder:v1";
+
+const isServer = (s: Deployed | null | undefined) => !s || [s.alsoAt, s.keys, s.mods].every(Array.isArray);
 
 /** Restores a saved state, filling fields added since it was written. Never throws. */
 export function parseSavedState(raw: string | null): BuilderState {
@@ -162,6 +296,13 @@ export function parseSavedState(raw: string | null): BuilderState {
       ...DEFAULT_STATE,
       ...saved,
       server,
+      auto: { ...DEFAULT_STATE.auto, ...saved.auto },
+      guideDone: Array.isArray(saved.guideDone) ? saved.guideDone : [],
+      friendsHave: Array.isArray(saved.friendsHave?.mods) ? saved.friendsHave : null,
+      // Without the file it came from, an import cannot be written back.
+      ...((saved.carried && typeof saved.carried.source !== "string") || !isServer(saved.deployed) || !isServer(saved.pending)
+        ? { carried: null, deployed: null, pending: null }
+        : {}),
       // A reload interrupts in-flight lookups, and older saves lack dependency details; queue them again.
       mods: (Array.isArray(saved.mods) ? saved.mods : []).map((m) =>
         m.status === "loading" || !Array.isArray(m.requiredDeps) || m.requiredDeps.some((d) => !("clientSide" in d))
@@ -176,9 +317,10 @@ export function parseSavedState(raw: string | null): BuilderState {
 
 function loadState(): BuilderState {
   try {
-    return parseSavedState(localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY));
+    const saved = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+    return saved === null ? newSetup() : parseSavedState(saved);
   } catch {
-    return DEFAULT_STATE;
+    return newSetup();
   }
 }
 

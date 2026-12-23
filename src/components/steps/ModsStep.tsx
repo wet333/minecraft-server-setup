@@ -2,8 +2,9 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Check, Download, ExternalLink, Gauge, Heart, Loader2, Plus, RefreshCw, Search, Server, UserCheck, Users } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
 import { PERFORMANCE_PACK } from "../../lib/content";
-import { LOADER_CATEGORIES, formatCount, searchMods, type SearchHit, type SortIndex } from "../../lib/modrinth";
-import { PLACEMENT_TEXT, kindOf, placement, type PlacementKind } from "../../lib/sides";
+import { LOADER_CATEGORIES, formatCount, searchMods, splitByBuild, type ProjectSummary, type SearchHit, type SortIndex } from "../../lib/modrinth";
+import { PLACEMENT_TEXT, kindOf, type PlacementKind } from "../../lib/sides";
+import { listNames } from "../../lib/text";
 import { Badge, Button, Segmented, Select, buttonClass, cx, useToast } from "../ui/core";
 import { ModIcon, Slot } from "../ui/slot";
 import { CategoryFilter, categoryLabel } from "./CategoryFilter";
@@ -19,8 +20,8 @@ const SORTS: { value: SortIndex; label: string }[] = [
   { value: "newest", label: "Newest" },
 ];
 
-const PLACEMENT_ICON: Record<PlacementKind, typeof Server> = { both: Users, server: Server, players: UserCheck };
-const PLACEMENT_TONE = { both: "teal", server: "emerald", players: "neutral" } as const;
+const PLACEMENT_ICON: Record<PlacementKind, typeof Server> = { both: Users, server: Server, recommended: Server, players: UserCheck };
+const PLACEMENT_TONE = { both: "teal", server: "emerald", recommended: "emerald", players: "neutral" } as const;
 
 export function PlacementBadge({ kind }: { kind: PlacementKind }) {
   const Icon = PLACEMENT_ICON[kind];
@@ -46,7 +47,13 @@ function highlight(text: string, query: string): ReactNode {
   );
 }
 
-export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (id: string, title: string) => void }) {
+const notReady = (names: string[], version: string) => `${listNames(names)} ${names.length === 1 ? "has" : "have"} no build for ${version} yet.`;
+
+export function ModsStep({ builder, onRemove, onCheckUpdates }: {
+  builder: Builder;
+  onRemove: (id: string, title: string) => void;
+  onCheckUpdates: () => void;
+}) {
   const { state, actions } = builder;
   const toast = useToast();
   const [query, setQuery] = useState("");
@@ -61,20 +68,42 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [packBusy, setPackBusy] = useState(false);
+  /** Which mods of the performance pack have a build for this version; null until known. */
+  const [pack, setPack] = useState<{ version: string; fits: ProjectSummary[]; without: ProjectSummary[] } | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 250);
     return () => clearTimeout(t);
   }, [query]);
 
-  useEffect(() => setOffset(0), [debounced, sort, scope, categories, state.mcVersion]);
+  // A pack must not offer a mod that would then be left out. If the check fails, adding checks again.
+  useEffect(() => {
+    if (!state.mcVersion) return;
+    let current = true;
+    splitByBuild(PERFORMANCE_PACK, state.mcVersion)
+      .then((r) => current && setPack({ version: state.mcVersion, ...r }))
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [state.mcVersion]);
+
+  // Someone who types a name wants that mod, wherever it runs; the filters are for browsing.
+  const searching = debounced.trim() !== "";
+  const hideClientOnly = scope === "server" && !searching;
+  const filtering = searching || categories.length > 0;
+  const hideLibraries = !filtering;
+  // Another order is for narrowing something down; the plain list starts with what most people use.
+  const order = filtering ? sort : "relevance";
+
+  useEffect(() => setOffset(0), [debounced, order, scope, categories, state.mcVersion]);
 
   useEffect(() => {
     if (!state.mcVersion) return;
     const ctrl = new AbortController();
     setLoading(true);
     setError(null);
-    searchMods({ query: debounced, mcVersion: state.mcVersion, hideClientOnly: scope === "server", sort, offset, categories, limit: PAGE, signal: ctrl.signal })
+    searchMods({ query: debounced, mcVersion: state.mcVersion, hideClientOnly, hideLibraries, sort: order, offset, categories, limit: PAGE, signal: ctrl.signal })
       .then((r) => {
         setHits((prev) => (offset === 0 ? r.hits : [...prev, ...r.hits]));
         setTotal(r.total_hits);
@@ -86,18 +115,27 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
         setLoading(false);
       });
     return () => ctrl.abort();
-  }, [debounced, sort, scope, categories, offset, state.mcVersion, attempt]);
+  }, [debounced, order, hideClientOnly, hideLibraries, categories, offset, state.mcVersion, attempt]);
 
   const picked = new Set(state.mods.map((m) => m.projectId));
-  const packMissing = PERFORMANCE_PACK.filter((slug) => !state.mods.some((m) => m.slug === slug)).length;
+  /** Installed already because a picked mod needs them. */
+  const included = new Set([...builder.serverProjects, ...builder.players].map((p) => p.projectId));
+  const packNow = pack?.version === state.mcVersion ? pack : null;
+  const packSlugs = packNow ? packNow.fits.map((p) => p.slug) : PERFORMANCE_PACK;
+  const packMissing = packSlugs.filter((slug) => !state.mods.some((m) => m.slug === slug)).length;
+  const packNames = packNow?.fits.length ? listNames(packNow.fits.map((p) => p.title)) : "Lithium, FerriteCore and Krypton";
   const firstLoad = loading && offset === 0 && hits.length === 0;
   const refreshing = loading && offset === 0 && hits.length > 0;
 
   const addPack = async () => {
     setPackBusy(true);
     try {
-      const added = await actions.addBySlugs(PERFORMANCE_PACK);
-      toast({ message: added ? `Added ${added} performance mod${added === 1 ? "" : "s"}.` : "The performance pack is already in your inventory." });
+      const { added, without } = await actions.addBySlugs(PERFORMANCE_PACK);
+      // Cached by now; covers a first check that failed, so the card stops offering what cannot be added.
+      const version = state.mcVersion;
+      splitByBuild(PERFORMANCE_PACK, version).then((r) => setPack({ version, ...r })).catch(() => {});
+      const left = without.length ? ` ${notReady(without, state.mcVersion)}` : "";
+      toast({ message: (added ? `Added ${added} performance mod${added === 1 ? "" : "s"}.` : "Nothing to add.") + left });
     } catch {
       toast({ message: "Could not reach Modrinth. Try again in a moment." });
     } finally {
@@ -105,7 +143,6 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
     }
   };
 
-  const filtering = debounced.trim() !== "" || categories.length > 0;
   const inCategories = categories.length ? ` in ${categories.map(categoryLabel).join(" + ")}` : "";
   const status = error
     ? "Search failed."
@@ -114,12 +151,19 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
       : total === 0
         ? `No mods${debounced.trim() ? ` match “${debounced.trim()}”` : ""}${inCategories}.`
         : `${total.toLocaleString()} mod${total === 1 ? "" : "s"}${inCategories} for Fabric ${state.mcVersion}${
-            debounced.trim() ? ` matching “${debounced.trim()}”` : sort === "relevance" ? ", most downloaded first" : ""
-          }.`;
+            debounced.trim() ? ` matching “${debounced.trim()}”` : order === "relevance" ? ", most downloaded first" : ""
+          }.${hideLibraries ? " Libraries are hidden: mods bring the ones they need." : ""}`;
 
   return (
     <div>
       <StepHeader id="mods" />
+
+      {state.deployed && state.mods.length > 0 && (
+        <p className="mb-4 text-sm text-muted">
+          Your mods stay at the versions {state.deployed.imported ? "your server has" : "you downloaded"}.{" "}
+          <button type="button" className={buttonClass("link", "sm", "text-sm")} onClick={onCheckUpdates}>Check for updates</button>
+        </p>
+      )}
 
       <div className="pixel z-20 card p-3 backdrop-blur sm:p-4 lg:sticky lg:top-[calc(var(--header-h)+8px)]">
         <div className="relative">
@@ -136,25 +180,31 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
           />
         </div>
         <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="sm:w-80">
-            <span id="scope-label" className="sr-only">Which mods to show</span>
-            <Segmented
-              size="sm"
-              labelledBy="scope-label"
-              value={scope}
-              onChange={setScope}
-              options={[
-                { value: "server", label: "Runs on server", hint: "Hide mods that only work in the players' game" },
-                { value: "all", label: "Everything", hint: "Include client-only mods; they go in the players' mods folder" },
-              ]}
-            />
-          </div>
-          <div className="flex items-center gap-2">
-            <label htmlFor="sort" className="text-sm text-muted">Sort</label>
-            <Select id="sort" value={sort} onChange={(e) => setSort(e.target.value as SortIndex)} className="h-9 w-auto text-sm">
-              {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-            </Select>
-          </div>
+          {searching ? (
+            <p className="flex min-h-10 items-center text-sm text-muted">Searching every mod, also the ones that only run in the players' game.</p>
+          ) : (
+            <div className="sm:w-80">
+              <span id="scope-label" className="sr-only">Which mods to show</span>
+              <Segmented
+                size="sm"
+                labelledBy="scope-label"
+                value={scope}
+                onChange={setScope}
+                options={[
+                  { value: "server", label: "Runs on server", hint: "Hide mods that only work in the players' game" },
+                  { value: "all", label: "Everything", hint: "Include client-only mods; they go in the players' mods folder" },
+                ]}
+              />
+            </div>
+          )}
+          {filtering && (
+            <div className="flex shrink-0 items-center gap-2">
+              <label htmlFor="sort" className="text-sm text-muted">Sort</label>
+              <Select id="sort" value={sort} onChange={(e) => setSort(e.target.value as SortIndex)} className="h-9 w-auto text-sm">
+                {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+              </Select>
+            </div>
+          )}
         </div>
         <div className="-mx-1 mt-2 sm:mx-0">
           <CategoryFilter selected={categories} onChange={setCategories} />
@@ -163,19 +213,22 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
 
       <p role="status" className="mt-4 mb-3 text-sm text-muted">{status}</p>
 
-      {!filtering && (
+      {!filtering && state.mcVersion && (
         <div className="pixel mb-4 flex flex-col gap-3 border-2 border-dashed border-line p-4 sm:flex-row sm:items-center">
           <Slot size="lg" aria-hidden><Gauge className="h-6 w-6 text-copper-ink" /></Slot>
           <div className="flex-1">
             <p className="font-semibold">Performance pack</p>
-            <p className="text-sm text-muted">Lithium, FerriteCore and Krypton: a faster server, and players still join with plain Minecraft.</p>
+            <p className="text-sm text-muted">
+              {packNow && !packNow.fits.length ? "" : `${packNames}: a faster server, and players still join with plain Minecraft. `}
+              {!!packNow?.without.length && notReady(packNow.without.map((p) => p.title), state.mcVersion)}
+            </p>
           </div>
-          {packMissing === 0 ? (
+          {packNow && !packNow.fits.length ? null : packMissing === 0 ? (
             <p className="flex items-center gap-1.5 text-sm font-semibold text-emerald"><Check aria-hidden className="h-4 w-4" /> In your inventory</p>
           ) : (
             <Button onClick={addPack} disabled={packBusy}>
               {packBusy ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> : <Plus aria-hidden className="h-4 w-4" />}
-              {packMissing === PERFORMANCE_PACK.length ? "Add all three" : `Add the missing ${packMissing}`}
+              {packMissing < packSlugs.length ? `Add the missing ${packMissing}` : packMissing === 1 ? "Add it" : `Add ${packMissing === 2 ? "both" : "all three"}`}
             </Button>
           )}
         </div>
@@ -189,8 +242,8 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
       )}
 
       {firstLoad && (
-        <ul aria-busy="true" aria-label="Loading results" className="flex flex-col gap-2">
-          {Array.from({ length: 5 }, (_, i) => (
+        <ul aria-busy="true" aria-label="Loading results" className="grid gap-2 @4xl:grid-cols-2">
+          {Array.from({ length: 6 }, (_, i) => (
             <li key={i} className="pixel flex gap-4 card p-3">
               <div className="pixel skeleton h-14 w-14" />
               <div className="flex flex-1 flex-col gap-2 py-1"><div className="pixel skeleton h-4 w-1/3" /><div className="pixel skeleton h-3 w-4/5" /></div>
@@ -210,7 +263,7 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
                 <button type="button" className={buttonClass("link")} onClick={() => setCategories([])}>Clear categories</button>
               </li>
             )}
-            {scope === "server" && (
+            {hideClientOnly && (
               <li>
                 It may be a client-only mod.{" "}
                 <button type="button" className={buttonClass("link")} onClick={() => setScope("all")}>Show everything</button>
@@ -222,10 +275,12 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
       )}
 
       <h2 className="sr-only">Search results</h2>
-      <ul className={cx("flex flex-col gap-2 transition-opacity", refreshing && "opacity-60")}>
+      <ul className={cx("grid gap-2 transition-opacity @4xl:grid-cols-2", refreshing && "opacity-60")}>
         {hits.map((hit) => {
           const added = picked.has(hit.project_id);
-          const kind = kindOf(placement(hit.client_side, hit.server_side));
+          const auto = !added && included.has(hit.project_id);
+          const neededBy = listNames(builder.reasons.get(hit.project_id) ?? []);
+          const kind = kindOf({ id: hit.project_id, slug: hit.slug, clientSide: hit.client_side, serverSide: hit.server_side });
           const tags = hit.categories.filter((c) => !LOADER_CATEGORIES.has(c)).slice(0, 2);
           return (
             <li
@@ -268,6 +323,17 @@ export function ModsStep({ builder, onRemove }: { builder: Builder; onRemove: (i
                     className="text-emerald"
                   >
                     <Check aria-hidden className="h-4 w-4" /> Added
+                  </Button>
+                ) : auto ? (
+                  // Still a button, so a library can be picked by hand, e.g. to choose where it is installed.
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title={`Already included for ${neededBy}. Click to pick it yourself.`}
+                    aria-label={`${hit.title} is already included for ${neededBy}. Pick it yourself`}
+                    onClick={() => actions.addMod(hit)}
+                  >
+                    <Check aria-hidden className="h-4 w-4" /> Included
                   </Button>
                 ) : (
                   <Button size="sm" aria-label={`Add ${hit.title}`} onClick={() => actions.addMod(hit)}>

@@ -1,23 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useBuilder } from "./hooks/useBuilder";
 import { useMediaQuery } from "./hooks/useMediaQuery";
 import { useOptions } from "./hooks/useOptions";
+import { replacesServer } from "./lib/existing";
 import { buildPlayerModsZip, buildServerKit, kitNames } from "./lib/kit";
 import { saveFile, saveGeneratedFile } from "./lib/download";
 import type { DownloadProgress } from "./lib/modrinth";
 import { shareUrl } from "./lib/share";
+import { exportBlock, type ExportBlock } from "./lib/status";
 import { Header } from "./components/layout/Header";
-import { ServerPanel, type PanelTab } from "./components/layout/InventoryPanel";
+import { ServerPanel, sheetRowId, type PanelTab } from "./components/layout/InventoryPanel";
 import { Dock, Footer, StepNav } from "./components/layout/Chrome";
 import { VersionStep } from "./components/steps/VersionStep";
 import { ModsStep } from "./components/steps/ModsStep";
 import { ServerStep } from "./components/steps/ServerStep";
-import { ExportStep, type Busy } from "./components/steps/ExportStep";
-import { RunGuideDialog } from "./components/dialogs/RunGuideDialog";
-import { ImportDialog, ModDialog, OptionsDialog, ResetDialog } from "./components/dialogs/OtherDialogs";
+import { EULA_ID, ExportStep, PROBLEMS_ID, UPDATE_ID, type Busy } from "./components/steps/ExportStep";
+import { RunGuideDialog, type Exported } from "./components/dialogs/RunGuideDialog";
+import { ImportDialog, ModDialog, OptionsDialog, ResetDialog, SharedDialog } from "./components/dialogs/OtherDialogs";
+import { UpdatesDialog } from "./components/dialogs/UpdatesDialog";
 import { Dialog, PreviewProvider, copyText, cx, useToast } from "./components/ui/core";
 
-type DialogName = "guide" | "import" | "options" | "reset" | null;
+type DialogName = "guide" | "import" | "updates" | "options" | "reset" | null;
 
 export default function App() {
   const builder = useBuilder();
@@ -28,26 +31,24 @@ export default function App() {
   const toast = useToast();
   const [dialog, setDialog] = useState<DialogName>(null);
   const [openMod, setOpenMod] = useState<string | null>(null);
-  const [justExported, setJustExported] = useState(false);
+  const [exported, setExported] = useState<Exported>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [panel, setPanel] = useState<PanelTab | null>(null);
+  const [eulaError, setEulaError] = useState(false);
 
   useEffect(() => {
-    if (builder.sharedLoaded) {
-      toast({ message: "Loaded a shared setup. Mod versions are being checked." });
-      builder.dismissShared();
-    }
-  }, [builder.sharedLoaded, builder, toast]);
+    if (builder.shared?.kind !== "opened") return;
+    toast({ message: "Opened the shared setup. Its mods come at their newest versions." });
+    actions.dismissShared();
+  }, [builder.shared, actions, toast]);
 
-  // Report the outcome of "check for updates" once every mod has been resolved again.
-  const [updateCheck, setUpdateCheck] = useState<Map<string, string | null> | null>(null);
+  // The reminder goes away for good once the EULA is accepted, also if the box is unticked later.
   useEffect(() => {
-    if (!updateCheck || state.mods.some((m) => m.status === "pending" || m.status === "loading")) return;
-    const changed = state.mods.filter((m) => updateCheck.has(m.projectId) && updateCheck.get(m.projectId) !== m.versionId).length;
-    toast({ message: changed ? `Updated ${changed} mod${changed === 1 ? "" : "s"} to newer versions.` : "Everything is already up to date." });
-    setUpdateCheck(null);
-  }, [updateCheck, state.mods, toast]);
+    if (state.eulaAccepted) setEulaError(false);
+  }, [state.eulaAccepted]);
 
+  /** Friends' names are personal, so say that they go along. */
+  const named = !!(state.server.ops.trim() || state.server.whitelist.trim());
   const removeMod = (id: string, title: string) => {
     const undo = actions.removeMod(id);
     toast({ message: `Removed ${title}.`, action: { label: "Undo", onClick: undo } });
@@ -57,7 +58,7 @@ export default function App() {
     const ok = await copyText(shareUrl(state));
     toast({
       message: ok
-        ? "Share link copied. It carries your mods and settings, never your EULA choice or passwords."
+        ? `Share link copied. It carries your mods and settings${named ? ", with the usernames you entered" : ""}. Never your EULA choice or passwords.`
         : "Could not copy the link. Your browser blocked clipboard access.",
     });
   };
@@ -69,14 +70,50 @@ export default function App() {
   const failed = (what: string, e: unknown) =>
     toast({ message: `Could not build ${what}: ${e instanceof Error && /checksum|CDN/.test(e.message) ? e.message : "Modrinth did not answer. Try again in a moment."}` });
 
+  /** Shows what blocks an export, in the Export step, and moves focus there. */
+  const showBlock = (block: NonNullable<ExportBlock>) => {
+    // The guide can start a download too, and would cover what is missing.
+    setDialog(null);
+    if (block === "eula") setEulaError(true);
+    if (!desktop) setPanel(null);
+    if (block === "pending") {
+      toast({ message: builder.issues.find((i) => i.pending)?.message ?? "Try again in a few seconds." });
+      return;
+    }
+    if (state.tab !== "export") actions.goTo("export");
+    // After the step has rendered and the phone sheet has given focus back.
+    setTimeout(() => document.getElementById(block === "eula" ? EULA_ID : PROBLEMS_ID)?.focus(), 50);
+  };
+  /** Gate for every way the compose file leaves the app. */
+  const canExport = () => {
+    const block = exportBlock(state, builder.issues);
+    if (block) showBlock(block);
+    return !block;
+  };
+
+  const focusUpdateSteps = () => setTimeout(() => document.getElementById(UPDATE_ID)?.focus(), 50);
+
   const downloadKit = async () => {
+    if (!canExport()) return;
     setBusy({ kind: "kit", label: "Crafting…" });
     try {
       const saved = await saveGeneratedFile(names.zip, "application/zip", "Zip archive", [".zip"], () => buildServerKit(state, progressFor("kit")));
-      if (saved) {
-        setJustExported(true);
+      if (!saved) return;
+      // What went into the zip, not what the page shows after a long download.
+      actions.markDeployed(state, true);
+      const guide = () => {
+        setExported(state.deployed ? "again" : "first");
         setDialog("guide");
-      }
+      };
+      if (replacesServer(state)) {
+        // The run guide starts a new server, which would leave this one's world behind or convert it without a backup.
+        toast({
+          message: `Saved ${saved}. Follow the steps below to put it on your server.`,
+          // A server made here may never have been started; then there is nothing to update or to warn about.
+          ...(state.deployed?.imported ? {} : { action: { label: "It never ran", onClick: () => (actions.neverRan(), guide()) } }),
+        });
+        focusUpdateSteps();
+      } else guide();
     } catch (e) {
       failed("the kit", e);
     } finally {
@@ -84,9 +121,14 @@ export default function App() {
     }
   };
   const downloadCompose = async () => {
-    await saveFile("docker-compose.yml", new Blob([builder.yaml], { type: "application/yaml" }), "Docker Compose file", [".yml", ".yaml"]);
+    if (!canExport()) return;
+    const saved = await saveFile("docker-compose.yml", new Blob([builder.yaml], { type: "application/yaml" }), "Docker Compose file", [".yml", ".yaml"]);
+    if (saved) actions.markDeployed(state);
   };
   const downloadPlayerMods = async () => {
+    // Friends' mods do not depend on the EULA, only on the mods being sorted out.
+    const block = exportBlock(state, builder.issues);
+    if (block && block !== "eula") return showBlock(block);
     setBusy({ kind: "players", label: "Preparing…" });
     try {
       const saved = await saveGeneratedFile(names.playersZip, "application/zip", "Zip archive", [".zip"], () => buildPlayerModsZip(state, progressFor("players")));
@@ -98,10 +140,44 @@ export default function App() {
     }
   };
 
+  /** The sheet to go back to after looking at a mod from it. */
+  const sheet = useRef<PanelTab | null>(null);
   const openModDetails = (id: string) => {
     // On phones the sheet closes so the details dialog is not stacked on top of it.
+    sheet.current = desktop ? null : panel;
     if (!desktop) setPanel(null);
     setOpenMod(id);
+  };
+  const openUpdates = () => {
+    if (!desktop) setPanel(null);
+    setDialog("updates");
+  };
+  const undoable = (message: string, undo: () => void) => toast({ message, action: { label: "Undo", onClick: undo } });
+  const showGuide = () => {
+    setExported(null);
+    setDialog("guide");
+  };
+  const confirmUpdated = () => undoable("Your server is up to date with this page.", actions.confirmUpdated());
+  const closeModDetails = () => {
+    setOpenMod(null);
+    const back = sheet.current;
+    sheet.current = null;
+    if (back) {
+      // Back to the same place in the list, or next to a mod that was removed.
+      const at = state.mods.findIndex((m) => m.projectId === openMod);
+      const rows = [state.mods[at], state.mods[at + 1], state.mods[at - 1]].flatMap((m) => (m ? sheetRowId(m.projectId) : []));
+      // The details give focus back to the page first, so the sheet knows where to return it.
+      setTimeout(() => {
+        setPanel(back);
+        setTimeout(() => rows.map((id) => document.getElementById(id)).find(Boolean)?.focus(), 50);
+      });
+      return;
+    }
+    // Fixing or removing a mod can take away the Export notice that opened this dialog; without it
+    // the browser would drop focus to the page.
+    setTimeout(() => {
+      if (document.activeElement === document.body) document.getElementById("kit-title")?.focus({ preventScroll: true });
+    }, 50);
   };
   const panelContent = (fill: boolean) =>
     panel && (
@@ -110,9 +186,12 @@ export default function App() {
         tab={panel}
         onTab={setPanel}
         onClose={fill ? () => setPanel(null) : undefined}
+        onLeave={() => !fill && setPanel(null)}
         onOpenMod={openModDetails}
-        onChecked={setUpdateCheck}
+        onCheckUpdates={openUpdates}
+        onCopied={() => actions.markDeployed(state)}
         onDownloadCompose={downloadCompose}
+        canExport={canExport}
         fill={fill}
       />
     );
@@ -124,7 +203,7 @@ export default function App() {
       </a>
       <Header
         builder={builder}
-        onShowGuide={() => (setJustExported(false), setDialog("guide"))}
+        onShowGuide={showGuide}
         onShare={share}
         onImport={() => setDialog("import")}
         onOptions={() => setDialog("options")}
@@ -134,17 +213,25 @@ export default function App() {
       <div className={cx("mx-auto grid max-w-[1320px] gap-8 px-4 pt-8 sm:px-6", desktop && panel && "grid-cols-[minmax(0,1fr)_420px]")}>
         <main id="main" tabIndex={-1} className="@container min-w-0 focus:outline-none">
           {state.tab === "version" && <VersionStep builder={builder} onImport={() => setDialog("import")} />}
-          {state.tab === "mods" && <ModsStep builder={builder} onRemove={removeMod} />}
+          {state.tab === "mods" && <ModsStep builder={builder} onRemove={removeMod} onCheckUpdates={openUpdates} />}
           {state.tab === "server" && <ServerStep builder={builder} />}
           {state.tab === "export" && (
             <ExportStep
               builder={builder}
               busy={busy}
+              eulaError={eulaError}
               onDownloadKit={downloadKit}
               onDownloadCompose={downloadCompose}
               onDownloadPlayerMods={downloadPlayerMods}
+              onShowGuide={showGuide}
               onShare={share}
-              onShowGuide={() => (setJustExported(false), setDialog("guide"))}
+              onOpenMod={openModDetails}
+              onRemoveMod={removeMod}
+              onNewServer={() => {
+                const { serverName, undo } = actions.forgetServer();
+                undoable(`This is now a new server called ${serverName}. If the old one runs on the same computer, give this one another port.`, undo);
+              }}
+              onUpdated={confirmUpdated}
             />
           )}
           <StepNav builder={builder} />
@@ -160,25 +247,24 @@ export default function App() {
       </div>
 
       <Footer />
-      <Dock builder={builder} panel={panel} onPanel={setPanel} onOpenMod={openModDetails} />
+      <Dock builder={builder} panel={panel} busy={busy} onPanel={setPanel} onOpenMod={openModDetails} onDownloadKit={downloadKit} onShowGuide={showGuide} />
 
       {!desktop && (
         <Dialog open={!!panel} onClose={() => setPanel(null)} title="Your server">
           <div className="-mx-5 -my-5">{panelContent(false)}</div>
         </Dialog>
       )}
-      <RunGuideDialog open={dialog === "guide"} onClose={() => setDialog(null)} builder={builder} justExported={justExported} />
+      <RunGuideDialog open={dialog === "guide"} onClose={() => setDialog(null)} builder={builder} exported={exported} busy={busy} onDownloadPlayerMods={downloadPlayerMods} onUpdated={confirmUpdated} />
       <ImportDialog open={dialog === "import"} onClose={() => setDialog(null)} builder={builder} />
+      <SharedDialog builder={builder} onOpened={(undo) => undoable("Opened the shared setup. Its mods come at their newest versions.", undo)} />
+      <UpdatesDialog open={dialog === "updates"} onClose={() => setDialog(null)} builder={builder} onUpdated={undoable} />
       <OptionsDialog open={dialog === "options"} onClose={() => setDialog(null)} options={options} setOptions={setOptions} />
       <ResetDialog
         open={dialog === "reset"}
         onClose={() => setDialog(null)}
-        onConfirm={() => {
-          actions.reset();
-          toast({ message: "Started over." });
-        }}
+        onConfirm={() => undoable("Started over.", actions.reset())}
       />
-      <ModDialog modId={openMod} onClose={() => setOpenMod(null)} builder={builder} onRemove={removeMod} />
+      <ModDialog modId={openMod} onClose={closeModDetails} builder={builder} onRemove={removeMod} />
     </PreviewProvider>
   );
 }

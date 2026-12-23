@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
-import { AlertTriangle, Boxes, Download, FileCode2, Loader2, Plus, UserCheck, Users, X } from "lucide-react";
+import { AlertTriangle, Boxes, ChevronRight, Download, FileCode2, Loader2, Plus, UserCheck, Users, X } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
-import { placement } from "../../lib/sides";
+import { PLACEMENT_TEXT, kindOf, placement } from "../../lib/sides";
+import { listNames, plural } from "../../lib/text";
 import type { SelectedMod } from "../../lib/state";
 import { Button, CopyButton, buttonClass, cx, usePreview } from "../ui/core";
 import { ModIcon, Slot, SlotBadge } from "../ui/slot";
@@ -21,11 +22,8 @@ export function modStatusText(m: SelectedMod, mcVersion: string): string {
       return `no build for ${mcVersion}, left out`;
     case "error":
       return "could not check, open to retry";
-    case "ok": {
-      const p = placement(m.clientSide, m.serverSide, m.sideOverride);
-      const where = p.server && p.players ? "server + players" : p.server ? "server only" : "players only";
-      return `${m.versionNumber}${m.versionType !== "release" ? ` (${m.versionType})` : ""} · ${where}`;
-    }
+    case "ok":
+      return `${m.versionNumber}${m.versionType !== "release" ? ` (${m.versionType})` : ""} · ${PLACEMENT_TEXT[kindOf({ ...m, id: m.projectId })].short.toLowerCase()}`;
   }
 }
 
@@ -34,17 +32,25 @@ export function slotBadge(mod: SelectedMod) {
   const p = placement(mod.clientSide, mod.serverSide, mod.sideOverride);
   if (mod.status === "loading" || mod.status === "pending") return <SlotBadge tone="copper"><Loader2 className="h-3 w-3 animate-spin" /></SlotBadge>;
   if (mod.status !== "ok") return <SlotBadge tone={mod.status === "error" ? "redstone" : "gold"}>!</SlotBadge>;
-  if (mod.versionType !== "release") return <SlotBadge tone="gold">β</SlotBadge>;
+  // One marker fits: what friends must install matters more than a beta build, which the details still name.
   if (p.players) return <SlotBadge tone="teal"><Users className="h-3 w-3" strokeWidth={3} /></SlotBadge>;
+  if (mod.versionType !== "release") return <SlotBadge tone="gold">β</SlotBadge>;
   return null;
 }
 
-function InventoryTab({ builder, onOpenMod, onChecked }: {
+/** A mod in the phone list, to go back to it after its details. */
+export const sheetRowId = (projectId: string) => `sheet-${projectId}`;
+
+function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
   builder: Builder;
+  /** Names instead of a grid of icons, for screens where nothing can be pointed at. */
+  list: boolean;
   onOpenMod: (id: string) => void;
-  onChecked?: (before: Map<string, string | null>) => void;
+  onCheckUpdates: () => void;
+  /** Closes the sheet, when there is one. */
+  onLeave: () => void;
 }) {
-  const { state, actions, players, vanillaOk, serverProjects } = builder;
+  const { state, actions, friends, vanillaOk, serverProjects } = builder;
   const [inspected, setInspected] = useState<SelectedMod | null>(null);
   const autoDeps = serverProjects.filter((p) => !state.mods.some((m) => m.projectId === p.projectId));
   const cells = Math.max(MIN_SLOTS, Math.ceil((state.mods.length + 1) / 6) * 6);
@@ -57,7 +63,31 @@ function InventoryTab({ builder, onOpenMod, onChecked }: {
         {" · "}Fabric {state.mcVersion || "—"} · {state.mods.length} picked · {serverProjects.length} on server
       </p>
 
-      <div>
+      {list ? (
+        <ul aria-label="Picked mods" className="flex flex-col gap-1.5">
+          {state.mods.map((m) => (
+            <li key={m.projectId}>
+              <button
+                id={sheetRowId(m.projectId)}
+                type="button"
+                onClick={() => onOpenMod(m.projectId)}
+                aria-label={`${m.title}: ${modStatusText(m, state.mcVersion)}. Open details`}
+                className="pixel flex w-full items-center gap-3 bg-slot p-1.5 pr-3 text-left hover:bg-hover"
+              >
+                <Slot size="md" badge={slotBadge(m)} aria-hidden><ModIcon url={m.iconUrl} className={m.status === "incompatible" ? "opacity-50 grayscale" : undefined} /></Slot>
+                <span className="min-w-0 flex-1 leading-snug">
+                  <span className="block truncate font-semibold">{m.title}</span>
+                  <span className={cx("block text-[13px]", m.status === "incompatible" || m.status === "error" ? "text-gold" : "text-muted")}>{modStatusText(m, state.mcVersion)}</span>
+                </span>
+                <ChevronRight aria-hidden className="h-4 w-4 shrink-0 text-faint" />
+              </button>
+            </li>
+          ))}
+          <li>
+            <Button className="w-full" onClick={() => (onLeave(), actions.goTo("mods"))}><Plus aria-hidden className="h-4 w-4" /> Add mods</Button>
+          </li>
+        </ul>
+      ) : <div>
         <ul aria-label="Picked mods" className="grid grid-cols-6 gap-1.5">
           {state.mods.map((m) => (
             <li key={m.projectId}>
@@ -71,9 +101,8 @@ function InventoryTab({ builder, onOpenMod, onChecked }: {
                 onPointerLeave={() => setInspected(null)}
                 onFocus={() => setInspected(m)}
                 onBlur={() => setInspected(null)}
-                className={m.status === "incompatible" ? "opacity-50 grayscale" : undefined}
               >
-                <ModIcon url={m.iconUrl} />
+                <ModIcon url={m.iconUrl} className={m.status === "incompatible" ? "opacity-50 grayscale" : undefined} />
               </Slot>
             </li>
           ))}
@@ -101,14 +130,14 @@ function InventoryTab({ builder, onOpenMod, onChecked }: {
             </span>
           )}
         </p>
-      </div>
+      </div>}
 
       <div className={cx("pixel flex items-start gap-2 px-3 py-2 text-sm", vanillaOk ? "bg-emerald-soft text-emerald" : "bg-teal-soft text-teal")}>
         {vanillaOk ? <UserCheck aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> : <Users aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />}
         <span>
           {vanillaOk
-            ? "Players can join with plain Minecraft."
-            : `Players need ${players.length} mod${players.length === 1 ? "" : "s"}. Your kit includes a folder with them, ready to paste into Minecraft.`}
+            ? `Players can join with plain Minecraft.${friends.extra.length ? ` To use ${listNames(friends.extraNames)}, they need the folder in your kit.` : ""}`
+            : `Players need ${plural(friends.needed.length, "mod")}${friends.extra.length ? `, and ${friends.extra.length} more ${friends.extra.length === 1 ? "is" : "are"} recommended` : ""}. Your kit includes a folder with them, ready to paste into Minecraft.`}
         </span>
       </div>
       {state.mods.some((m) => m.status === "incompatible" || m.status === "error") && (
@@ -138,11 +167,7 @@ function InventoryTab({ builder, onOpenMod, onChecked }: {
           <button
             type="button"
             className={buttonClass("link", "sm", "text-sm")}
-            onClick={() => {
-              const before = new Map(state.mods.map((m) => [m.projectId, m.versionId]));
-              actions.checkForUpdates();
-              onChecked?.(before);
-            }}
+            onClick={onCheckUpdates}
           >
             check for updates
           </button>
@@ -153,13 +178,13 @@ function InventoryTab({ builder, onOpenMod, onChecked }: {
   );
 }
 
-function ComposeTab({ builder, onDownloadCompose, fill }: { builder: Builder; onDownloadCompose: () => void; fill: boolean }) {
+function ComposeTab({ builder, onDownloadCompose, onCopied, canExport, fill }: { builder: Builder; onDownloadCompose: () => void; onCopied: () => void; canExport: () => boolean; fill: boolean }) {
   const { active } = usePreview();
   return (
     <div className={cx("flex flex-col", fill && "h-full")}>
       <div className="flex items-center gap-1 border-b-2 border-line py-1.5 pr-1.5 pl-3">
-        <span className="mr-auto min-w-0 truncate font-mono text-xs text-faint" title="Updates as you edit">{builder.yaml.split("\n").length} lines, live</span>
-        <CopyButton text={builder.yaml} />
+        <span className="mr-auto min-w-0 truncate font-mono text-xs text-faint" title="Updates as you edit">{builder.yaml.trimEnd().split("\n").length} lines, live</span>
+        <CopyButton text={builder.yaml} guard={canExport} onCopied={onCopied} />
         <Button variant="ghost" size="sm" onClick={onDownloadCompose}>
           <Download aria-hidden className="h-4 w-4" /> Download
         </Button>
@@ -178,14 +203,19 @@ const TABS: { id: PanelTab; label: string; icon: typeof Boxes }[] = [
  * The inventory and the compose file, one tab at a time. As a desktop side panel it fills its
  * column and only the active tab scrolls; inside the phone sheet the sheet itself scrolls.
  */
-export function ServerPanel({ builder, tab, onTab, onClose, onOpenMod, onChecked, onDownloadCompose, fill }: {
+export function ServerPanel({ builder, tab, onTab, onClose, onLeave, onOpenMod, onCheckUpdates, onCopied, onDownloadCompose, canExport, fill }: {
   builder: Builder;
   tab: PanelTab;
   onTab: (tab: PanelTab) => void;
   onClose?: () => void;
+  onLeave: () => void;
   onOpenMod: (id: string) => void;
-  onChecked?: (before: Map<string, string | null>) => void;
+  onCheckUpdates: () => void;
   onDownloadCompose: () => void;
+  /** The compose file left the app through the clipboard. */
+  onCopied: () => void;
+  /** Whether the compose file may be copied; otherwise takes the user to what is missing. */
+  canExport: () => boolean;
   /** Fill a fixed-height container (desktop) instead of growing with content (phone sheet). */
   fill: boolean;
 }) {
@@ -244,9 +274,9 @@ export function ServerPanel({ builder, tab, onTab, onClose, onOpenMod, onChecked
         className={cx(fill && "min-h-0 flex-1", fill && tab === "inventory" && "overflow-y-auto")}
       >
         {tab === "inventory" ? (
-          <InventoryTab builder={builder} onOpenMod={onOpenMod} onChecked={onChecked} />
+          <InventoryTab builder={builder} list={!fill} onLeave={onLeave} onOpenMod={onOpenMod} onCheckUpdates={onCheckUpdates} />
         ) : (
-          <ComposeTab builder={builder} onDownloadCompose={onDownloadCompose} fill={fill} />
+          <ComposeTab builder={builder} onDownloadCompose={onDownloadCompose} onCopied={onCopied} canExport={canExport} fill={fill} />
         )}
       </div>
     </div>

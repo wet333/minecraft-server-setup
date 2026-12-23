@@ -1,18 +1,31 @@
 import { Document, Scalar, YAMLMap, YAMLSeq } from "yaml";
 import { APP_NAME, APP_URL } from "./brand";
-import { placement } from "./sides";
+import { escapeValue, words } from "./composeFile";
+import { editCompose, keptSource, writtenBefore } from "./editCompose";
+import { goodForPlayers, placement } from "./sides";
 import { type BuilderState, type SelectedMod, VANILLA_DEFAULTS, toProjectName } from "./state";
 
 const IMAGE = "itzg/minecraft-server";
-const BACKUP_IMAGE = "itzg/mc-backup";
-const VOLUME = "mc-data";
+export const BACKUP_IMAGE = "itzg/mc-backup";
+export const VOLUME = "mc-data";
+export const FOLDER = "./data";
+const BACKUP_VOLUME = "mc-backups";
 
-const list = (text: string) =>
-  text
-    .split(/[\s,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .join(",");
+/** Quotes every value, so YAML never reads "1.20" or "no" as something else. */
+export const YAML_STYLE = { defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN", lineWidth: 0 } as const;
+
+/** What a server without the variable runs with: Minecraft's own defaults, and the image's for difficulty. */
+export const UNSET = {
+  ...VANILLA_DEFAULTS,
+  motd: "",
+  mode: "survival",
+  difficulty: "easy",
+  hardcore: false,
+  pvp: true,
+  levelType: "minecraft:normal",
+} as const;
+
+export const list = (text: string) => words(text).join(",");
 
 export interface PinnedProject {
   projectId: string;
@@ -20,6 +33,7 @@ export interface PinnedProject {
   title: string;
   versionId: string;
   versionNumber: string;
+  published?: string | null;
 }
 
 /** Ports that mods open on top of the game port. */
@@ -31,6 +45,12 @@ export const MOD_PORTS: Record<string, { port: string; label: string }> = {
   squaremap: { port: "8080:8080/tcp", label: "squaremap web map" },
 };
 
+/**
+ * Mods that need a graphics driver. The server container has none, so they crash the server
+ * thread while the first world is created and leave a half-written world behind.
+ */
+export const GPU_MODS = new Set(["c2me-ocl"]);
+
 const resolved = (state: BuilderState) => state.mods.filter((m) => m.status === "ok" && m.versionId);
 
 /** Whether the server installs the mod: Modrinth's side data unless the user overrode it. */
@@ -39,24 +59,26 @@ export const installsOnServer = (m: SelectedMod) => placement(m.clientSide, m.se
 /** Whether every player must install the mod to join. */
 export const neededByPlayers = (m: SelectedMod) => placement(m.clientSide, m.serverSide, m.sideOverride).players;
 
-const pin = (p: { id: string; slug: string; title: string; versionId: string; versionNumber: string | null }): PinnedProject => ({
-  projectId: p.id, slug: p.slug, title: p.title, versionId: p.versionId, versionNumber: p.versionNumber ?? "",
+const pin = (p: { id: string; slug: string; title: string; versionId: string; versionNumber: string | null; published?: string | null }): PinnedProject => ({
+  projectId: p.id, slug: p.slug, title: p.title, versionId: p.versionId, versionNumber: p.versionNumber ?? "", published: p.published,
 });
 
-/** Adds each mod and its pinned dependencies, once each, in selection order. */
+/**
+ * Adds each mod and its pinned dependencies, once each, in selection order. Mods looked up at
+ * different times can name different builds of a library; the newest one suits them all.
+ */
 function collect(mods: SelectedMod[]) {
-  const seen = new Set<string>();
-  const out: PinnedProject[] = [];
-  const add = (p: PinnedProject) => {
-    if (seen.has(p.projectId)) return;
-    seen.add(p.projectId);
-    out.push(p);
-  };
-  for (const m of mods) add(pin({ ...m, id: m.projectId, versionId: m.versionId! }));
+  const out = new Map<string, PinnedProject>();
+  for (const m of mods) if (!out.has(m.projectId)) out.set(m.projectId, pin({ ...m, id: m.projectId, versionId: m.versionId! }));
+  const picked = new Set(out.keys());
   for (const m of mods) {
-    for (const d of m.requiredDeps) if (d.versionId) add(pin({ ...d, versionId: d.versionId }));
+    for (const d of m.requiredDeps) {
+      if (!d.versionId || picked.has(d.id)) continue;
+      const have = out.get(d.id);
+      if (!have || (d.published ?? "") > (have.published ?? "")) out.set(d.id, pin({ ...d, versionId: d.versionId }));
+    }
   }
-  return out;
+  return [...out.values()];
 }
 
 /**
@@ -70,13 +92,15 @@ export function pinnedProjects(state: BuilderState): PinnedProject[] {
 
 /**
  * What every player must install to join: mods the client needs and their dependencies,
- * plus libraries of server mods that the client requires on their own.
+ * plus libraries of server mods that the client requires on their own. `recommended` adds the mods
+ * they can join without but want, such as voice chat: what goes in their folder.
  */
-export function playerMods(state: BuilderState): PinnedProject[] {
+export function playerMods(state: BuilderState, recommended = false): PinnedProject[] {
   const mods = resolved(state);
-  const out = collect(mods.filter(neededByPlayers));
+  const wanted = (m: SelectedMod) => neededByPlayers(m) || (recommended && goodForPlayers({ ...m, id: m.projectId }));
+  const out = collect(mods.filter(wanted));
   const ids = new Set(out.map((p) => p.projectId));
-  for (const m of mods.filter((x) => installsOnServer(x) && !neededByPlayers(x) && !x.sideOverride)) {
+  for (const m of mods.filter((x) => installsOnServer(x) && !wanted(x) && !x.sideOverride)) {
     for (const d of m.requiredDeps) {
       if (d.versionId && d.clientSide === "required" && !ids.has(d.id)) {
         ids.add(d.id);
@@ -97,15 +121,31 @@ export function dependencyReasons(state: BuilderState): Map<string, string[]> {
 }
 
 /** Required dependencies with no build for the game version; the server or the players' game would fail to start. */
-export function missingDependencies(state: BuilderState): { mod: string; dep: string }[] {
+export function missingDependencies(state: BuilderState): { modId: string; mod: string; dep: string }[] {
   return state.mods
     .filter((m) => m.status === "ok")
-    .flatMap((m) => m.requiredDeps.filter((d) => !d.versionId).map((d) => ({ mod: m.title, dep: d.title })));
+    .flatMap((m) => m.requiredDeps.filter((d) => !d.versionId).map((d) => ({ modId: m.projectId, mod: m.title, dep: d.title })));
 }
 
-export function extraPorts(state: BuilderState) {
-  return pinnedProjects(state).flatMap((p) => (MOD_PORTS[p.slug] ? [MOD_PORTS[p.slug]] : []));
+/** Server mods, or their dependencies, that cannot run without a GPU. */
+export function gpuModsOnServer(state: BuilderState): PinnedProject[] {
+  return pinnedProjects(state).filter((p) => GPU_MODS.has(p.slug));
 }
+
+/** Ports for mods that the new file opens. An imported file can use other ones on the host, or none. */
+export function extraPorts(state: BuilderState): { port: string; label: string }[] {
+  const wanted = pinnedProjects(state).flatMap((p) => (MOD_PORTS[p.slug] ? [MOD_PORTS[p.slug]] : []));
+  if (!state.carried) return wanted;
+  const open = editCompose(state).ports;
+  return wanted.flatMap(({ port, label }) => {
+    const inner = port.split(":")[1];
+    const found = open.find((p) => `${p.container}/${p.protocol}` === inner);
+    return found?.host ? [{ port: `${found.host}:${inner}`, label }] : [];
+  });
+}
+
+/** The side of a port mapping that players and routers see: "24454:24454/udp" -> "24454/udp". */
+export const hostPort = (mapping: string) => mapping.replace(/:[^/]*/, "");
 
 /** True when nothing has to be installed on the players' side. */
 export const vanillaClientsCanJoin = (state: BuilderState) => playerMods(state).length === 0;
@@ -130,8 +170,35 @@ export function javaTagFor(mcVersion: string): string {
   return "java25";
 }
 
-/** Environment variables understood by the itzg/minecraft-server image. */
+/** Where the new file keeps the world: a folder on the host or the name of a volume. */
+export const dataSource = (state: BuilderState): string => keptSource(state) ?? (state.server.storage === "volume" ? VOLUME : FOLDER);
+
+/**
+ * Where the backups go when this page adds them. Stacks on a NAS break on relative paths, so a new
+ * server there gets a volume. One that already makes backups keeps its place, and a file that was
+ * imported gets a folder, whatever the host.
+ */
+export function backupsPlace(state: BuilderState): string {
+  const server = state.pending ?? state.deployed;
+  // Backups stay with their world. If that moves, they go where a new server would have them.
+  const stays = server && server.data === dataSource(state);
+  if (state.carried || (stays && server.backups === undefined)) return "./backups";
+  return (stays && server.backups) || (state.host === "nas" ? BACKUP_VOLUME : "./backups");
+}
+
+/** Compose service that runs Minecraft in the new file. */
+export const serviceName = (state: BuilderState) => state.carried?.service ?? "mc";
+
+/** Compose project name; null keeps an imported file without one, where Docker uses the folder's name. */
+export function composeName(state: BuilderState): string | null {
+  const c = state.carried;
+  if (c && c.serverName === state.serverName) return c.project;
+  return toProjectName(state.serverName) || "minecraft";
+}
+
+/** Environment variables of the Minecraft service in the new file. */
 export function buildEnvironment(state: BuilderState): Record<string, string> {
+  if (state.carried) return editCompose(state).env;
   const s = state.server;
   const env: Record<string, string> = {
     // Only the user can accept the EULA; without it the image refuses to start, which is correct.
@@ -140,6 +207,13 @@ export function buildEnvironment(state: BuilderState): Record<string, string> {
     VERSION: state.mcVersion,
   };
   if (state.loaderVersion) env.FABRIC_LOADER_VERSION = state.loaderVersion;
+
+  // The image leaves server.properties alone for variables it does not get. So a value that is back
+  // at Minecraft's default must still be written if an earlier file changed it.
+  const written = writtenBefore(state);
+  const put = (key: string, value: string | number | boolean, vanilla: unknown) => {
+    if (value !== vanilla || written.has(key)) env[key] = String(value);
+  };
   env.MOTD = s.motd;
 
   // Downloaded once: the image keeps an existing server-icon.png, so a host that later blocks or
@@ -148,25 +222,26 @@ export function buildEnvironment(state: BuilderState): Record<string, string> {
 
   env.MODE = s.mode;
   env.DIFFICULTY = s.difficulty;
-  if (s.hardcore) env.HARDCORE = "true";
+  put("HARDCORE", s.hardcore, UNSET.hardcore);
   env.PVP = String(s.pvp);
   if (s.seed.trim()) env.SEED = s.seed.trim();
-  if (s.levelType !== "minecraft:normal") env.LEVEL_TYPE = s.levelType;
+  put("LEVEL_TYPE", s.levelType, UNSET.levelType);
 
-  if (s.maxPlayers !== VANILLA_DEFAULTS.maxPlayers) env.MAX_PLAYERS = String(s.maxPlayers);
-  if (s.viewDistance !== VANILLA_DEFAULTS.viewDistance) env.VIEW_DISTANCE = String(s.viewDistance);
-  if (s.simulationDistance !== VANILLA_DEFAULTS.simulationDistance)
-    env.SIMULATION_DISTANCE = String(s.simulationDistance);
-  if (s.onlineMode !== VANILLA_DEFAULTS.onlineMode) env.ONLINE_MODE = String(s.onlineMode);
-  if (s.allowFlight !== VANILLA_DEFAULTS.allowFlight) env.ALLOW_FLIGHT = String(s.allowFlight);
-  if (s.commandBlocks !== VANILLA_DEFAULTS.commandBlocks) env.ENABLE_COMMAND_BLOCK = String(s.commandBlocks);
-  if (s.spawnProtection !== VANILLA_DEFAULTS.spawnProtection) env.SPAWN_PROTECTION = String(s.spawnProtection);
+  put("MAX_PLAYERS", s.maxPlayers, UNSET.maxPlayers);
+  put("VIEW_DISTANCE", s.viewDistance, UNSET.viewDistance);
+  put("SIMULATION_DISTANCE", s.simulationDistance, UNSET.simulationDistance);
+  put("ONLINE_MODE", s.onlineMode, UNSET.onlineMode);
+  put("ALLOW_FLIGHT", s.allowFlight, UNSET.allowFlight);
+  put("ENABLE_COMMAND_BLOCK", s.commandBlocks, UNSET.commandBlocks);
+  put("SPAWN_PROTECTION", s.spawnProtection, UNSET.spawnProtection);
 
   if (s.whitelistEnabled) {
     env.ENABLE_WHITELIST = "true";
     // Kicks online players who are no longer listed when the whitelist changes.
     env.ENFORCE_WHITELIST = "true";
     if (list(s.whitelist)) env.WHITELIST = list(s.whitelist);
+  } else if (written.has("ENABLE_WHITELIST")) {
+    env.ENABLE_WHITELIST = "false";
   }
   if (list(s.ops)) env.OPS = list(s.ops);
 
@@ -177,6 +252,9 @@ export function buildEnvironment(state: BuilderState): Record<string, string> {
     // No REMOVE_OLD_MODS: the image already removes old versions and unlisted projects, and wiping
     // the folder would re-download every jar on each start.
     env.MODRINTH_DOWNLOAD_DEPENDENCIES = "none";
+  } else if (written.has("MODRINTH_PROJECTS")) {
+    // Without the variable the image leaves the mods folder alone; only an empty list takes the last mods away.
+    env.MODRINTH_PROJECTS = "";
   }
 
   env.MEMORY = `${s.memory}G`;
@@ -189,9 +267,12 @@ export function buildEnvironment(state: BuilderState): Record<string, string> {
 }
 
 export function buildCompose(state: BuilderState): string {
+  if (state.carried) return editCompose(state).text;
   const s = state.server;
   const ports = [`${s.port}:25565/tcp`, ...extraPorts(state).map((p) => p.port)];
-  const data = s.storage === "volume" ? VOLUME : "./data";
+  const data = dataSource(state);
+  // Compose replaces $NAME in values; a dollar sign in a message or a password is just that.
+  const literal = (env: Record<string, string>) => Object.fromEntries(Object.entries(env).map(([k, v]) => [k, escapeValue(v)]));
 
   const services: Record<string, unknown> = {
     mc: {
@@ -202,7 +283,7 @@ export function buildCompose(state: BuilderState): string {
       tty: true,
       stdin_open: true,
       ports,
-      environment: buildEnvironment(state),
+      environment: literal(buildEnvironment(state)),
       volumes: [`${data}:/data`],
     },
   };
@@ -211,7 +292,7 @@ export function buildCompose(state: BuilderState): string {
       image: BACKUP_IMAGE,
       restart: "unless-stopped",
       depends_on: { mc: { condition: "service_healthy" } },
-      environment: {
+      environment: literal({
         RCON_HOST: "mc",
         RCON_PASSWORD: state.rconPassword,
         BACKUP_INTERVAL: s.backupInterval,
@@ -219,15 +300,16 @@ export function buildCompose(state: BuilderState): string {
         // No point archiving an unchanged world.
         PAUSE_IF_NO_PLAYERS: "true",
         ...(s.timezone.trim() ? { TZ: s.timezone.trim() } : {}),
-      },
-      volumes: [`${data}:/data:ro`, "./backups:/backups"],
+      }),
+      volumes: [`${data}:/data:ro`, `${backupsPlace(state)}:/backups`],
     };
   }
 
+  const volumes = [data, ...(s.backups ? [backupsPlace(state)] : [])].filter((place) => place === VOLUME || place === BACKUP_VOLUME);
   const doc = new Document({
-    name: toProjectName(state.serverName) || "minecraft",
+    name: composeName(state),
     services,
-    ...(s.storage === "volume" ? { volumes: { [VOLUME]: {} } } : {}),
+    ...(volumes.length ? { volumes: Object.fromEntries(volumes.map((name) => [name, {}])) } : {}),
   });
 
   doc.commentBefore = ` Generated by ${APP_NAME} (${APP_URL})\n Start it with: docker compose up -d`;
@@ -236,23 +318,24 @@ export function buildCompose(state: BuilderState): string {
   const plain = [["name"], ["services", "mc", "image"], ["services", "mc", "restart"], ["services", "mc", "stop_grace_period"]];
   if (s.backups) plain.push(["services", "backups", "image"], ["services", "backups", "restart"], ["services", "backups", "depends_on", "mc", "condition"]);
   for (const path of plain) (doc.getIn(path, true) as Scalar).type = Scalar.PLAIN;
-  if (s.storage === "volume") ((doc.get("volumes") as YAMLMap).items[0].value as YAMLMap).flow = true;
+  for (const name of volumes) (doc.getIn(["volumes", name]) as YAMLMap).flow = true;
 
   const portSeq = doc.getIn(["services", "mc", "ports"]) as YAMLSeq<Scalar>;
   portSeq.items[0].commentBefore = " Game port";
   extraPorts(state).forEach((p, i) => (portSeq.items[i + 1].commentBefore = ` ${p.label}`));
 
-  return doc.toString({ defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN", lineWidth: 0 });
+  return doc.toString(YAML_STYLE);
 }
 
 /**
  * Suggested Java heap. Modded servers need more as the mod count grows; each extra
- * handful of players adds loaded chunks. Capped where more memory stops helping.
+ * handful of players adds loaded chunks. Never so little that the first start struggles, and
+ * capped where more memory stops helping.
  */
 export function recommendMemory(serverModCount: number, maxPlayers: number): { gb: number; reason: string } {
   const base = serverModCount === 0 ? 2 : serverModCount <= 20 ? 4 : serverModCount <= 60 ? 6 : 8;
   const extra = Math.max(0, Math.ceil((maxPlayers - 10) / 10));
-  const gb = Math.min(base + extra, 16);
+  const gb = Math.min(Math.max(base + extra, 3), 16);
   const mods = serverModCount === 0 ? "no mods" : `${serverModCount} mod${serverModCount === 1 ? "" : "s"}`;
   return { gb, reason: `${gb} GB suits ${mods} and up to ${maxPlayers} players.` };
 }

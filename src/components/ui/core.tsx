@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Check, Copy, X } from "lucide-react";
 
 export function cx(...classes: (string | false | null | undefined)[]) {
@@ -111,6 +112,17 @@ export function Field({
   );
 }
 
+/**
+ * Focuses a form control by id, or the chosen option of a radio group labelled `<id>-label`.
+ * One that is in a closed row opens it first.
+ */
+export function focusField(id: string) {
+  const group = `[aria-labelledby="${id}-label"]`;
+  const el = document.getElementById(id) ?? document.querySelector<HTMLElement>(`${group} [aria-checked="true"]`) ?? document.querySelector<HTMLElement>(`${group} [role="radio"]`);
+  for (let row = el?.closest("details"); row; row = row.parentElement?.closest("details")) row.open = true;
+  el?.focus();
+}
+
 /** aria-describedby for an input inside <Field>. */
 export const describedBy = (id: string, opts: { hint?: boolean; error?: string | null }) =>
   opts.error ? `${id}-error` : opts.hint ? `${id}-hint` : undefined;
@@ -185,11 +197,13 @@ export function Toggle({ id, label, hint, checked, onChange, envKey }: {
 
 /* ---------- Segmented control (radio group) ---------- */
 
-export function Segmented<T extends string>({ value, options, onChange, labelledBy, size = "md" }: {
-  value: T;
+export function Segmented<T extends string>({ value, options, onChange, labelledBy, describedBy: describedById, size = "md" }: {
+  /** Null while nothing is chosen. */
+  value: T | null;
   options: { value: T; label: string; hint?: string }[];
   onChange: (v: T) => void;
   labelledBy: string;
+  describedBy?: string;
   size?: "sm" | "md";
 }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -199,7 +213,7 @@ export function Segmented<T extends string>({ value, options, onChange, labelled
     refs.current[next]?.focus();
   };
   return (
-    <div role="radiogroup" aria-labelledby={labelledBy} className="pixel flex flex-wrap gap-1 bg-slot p-1 slot">
+    <div role="radiogroup" aria-labelledby={labelledBy} aria-describedby={describedById} className="pixel flex flex-wrap gap-1 bg-slot p-1 slot">
       {options.map((o, i) => {
         const selected = o.value === value;
         return (
@@ -211,7 +225,7 @@ export function Segmented<T extends string>({ value, options, onChange, labelled
             type="button"
             role="radio"
             aria-checked={selected}
-            tabIndex={selected ? 0 : -1}
+            tabIndex={selected || (value === null && i === 0) ? 0 : -1}
             title={o.hint}
             onClick={() => onChange(o.value)}
             onKeyDown={(e) => {
@@ -247,13 +261,17 @@ export function NumberField({ id, value, onChange, min, max, step = 1, unit, lab
 }) {
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
-  const clamp = (n: number) => Math.min(max, Math.max(min, Math.round(n / step) * step));
+  // An imported server can be outside the usual range, and that must not pull its value in.
+  const [first] = useState(value);
+  const low = Math.min(min, first, value);
+  const high = Math.max(max, first, value);
+  const clamp = (n: number) => Math.min(high, Math.max(low, Math.round(n / step) * step));
   return (
     <div className="flex items-center gap-3">
       <input
         type="range"
-        min={min}
-        max={max}
+        min={low}
+        max={high}
         step={step}
         value={value}
         aria-labelledby={labelledBy ?? `${id}-label`}
@@ -272,9 +290,11 @@ export function NumberField({ id, value, onChange, min, max, step = 1, unit, lab
           onChange={(e) => {
             setDraft(e.target.value);
             const n = Number(e.target.value);
-            if (e.target.value.trim() && Number.isFinite(n) && n >= min && n <= max) onChange(n);
+            // Anything between two steps, like 4.5 GB, is rounded on leaving the field.
+            if (e.target.value.trim() && Number.isInteger(n / step) && n >= low && n <= high) onChange(n);
           }}
           onBlur={() => {
+            if (draft === String(value)) return;
             const n = Number(draft);
             const next = Number.isFinite(n) && draft.trim() ? clamp(n) : value;
             onChange(next);
@@ -305,17 +325,20 @@ export function Dialog({ open, onClose, title, description, children, footer, si
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const hostToasts = useContext(ToastHostContext);
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (open && !d.open) d.showModal();
     if (!open && d.open) d.close();
-  }, [open]);
+    if (open) return hostToasts(d);
+  }, [open, hostToasts]);
   return (
     <dialog
       ref={ref}
       aria-labelledby={titleId}
-      onClose={onClose}
+      // The event comes a frame late: only Escape closes a dialog that should be open, and by then it may be open again.
+      onClose={() => open && !ref.current?.open && onClose()}
       onClick={(e) => e.target === ref.current && onClose()}
       className={cx(
         "pixel m-auto max-h-[min(88vh,900px)] w-[calc(100vw-1.5rem)] overflow-hidden card p-0 text-ink",
@@ -355,9 +378,17 @@ interface ToastItem {
 const ToastContext = createContext<(t: Omit<ToastItem, "id">) => void>(() => {});
 export const useToast = () => useContext(ToastContext);
 
+/** An open dialog covers the page and makes the rest of it inert, so messages move into the dialog. Returns the way back. */
+const ToastHostContext = createContext<(dialog: HTMLElement) => () => void>(() => () => {});
+
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const [dialogs, setDialogs] = useState<HTMLElement[]>([]);
   const nextId = useRef(1);
+  const host = useCallback((dialog: HTMLElement) => {
+    setDialogs((list) => [...list, dialog]);
+    return () => setDialogs((list) => list.filter((d) => d !== dialog));
+  }, []);
   const show = useCallback((t: Omit<ToastItem, "id">) => {
     const id = nextId.current++;
     setItems((list) => [...list.slice(-2), { ...t, id }]);
@@ -365,8 +396,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
   return (
     <ToastContext.Provider value={show}>
-      {children}
-      <div
+      <ToastHostContext.Provider value={host}>{children}</ToastHostContext.Provider>
+      {createPortal(<div
         role="status"
         aria-live="polite"
         className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--dock-h)+12px)] z-50 flex flex-col items-center gap-2 px-4"
@@ -388,7 +419,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             )}
           </div>
         ))}
-      </div>
+      </div>, dialogs.at(-1) ?? document.body)}
     </ToastContext.Provider>
   );
 }
@@ -404,8 +435,10 @@ export async function copyText(text: string) {
   }
 }
 
-export function CopyButton({ text, label = "Copy", onCopied, className }: {
+export function CopyButton({ text, label = "Copy", onCopied, guard, className }: {
   text: string;
+  /** Runs first; returning false stops the copy (the guard explains why). */
+  guard?: () => boolean;
   label?: string;
   onCopied?: () => void;
   className?: string;
@@ -416,6 +449,7 @@ export function CopyButton({ text, label = "Copy", onCopied, className }: {
     <button
       type="button"
       onClick={async () => {
+        if (guard && !guard()) return;
         if (await copyText(text)) {
           setCopied(true);
           onCopied?.();
@@ -432,10 +466,10 @@ export function CopyButton({ text, label = "Copy", onCopied, className }: {
   );
 }
 
-export function CodeBlock({ code, onCopied }: { code: string; onCopied?: () => void }) {
+export function CodeBlock({ code, onCopied, wrap }: { code: string; onCopied?: () => void; /** For text rather than commands. */ wrap?: boolean }) {
   return (
     <div className="pixel slot flex items-start gap-1">
-      <pre className="min-w-0 flex-1 overflow-x-auto py-3 pl-4 font-mono text-[13px] leading-relaxed text-ink">{code}</pre>
+      <pre className={cx("min-w-0 flex-1 overflow-x-auto py-3 pl-4 text-ink", wrap ? "font-sans text-sm break-words whitespace-pre-wrap" : "font-mono text-[13px] leading-relaxed")}>{code}</pre>
       <CopyButton text={code} onCopied={onCopied} className="m-1.5 shrink-0" />
     </div>
   );

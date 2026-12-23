@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, FileUp, Loader2, RefreshCw, Search, Sparkles } from "lucide-react";
+import { AlertTriangle, ChevronDown, Loader2, MemoryStick, MonitorCheck, RefreshCw, Search, Sparkles, Terminal } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
 import { STEPS } from "../../lib/content";
+import { neededMemory } from "../../lib/guide";
 import type { GameVersion } from "../../lib/modrinth";
 import type { SelectedMod } from "../../lib/state";
 import { Button, Dialog, TextInput, Toggle, buttonClass, cx } from "../ui/core";
@@ -58,56 +59,115 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
 
   const suggested = showCounts ? best : latest;
 
+  // The version is already chosen on arrival, so the full list stays closed until someone asks for
+  // it, or until picked mods do not fit and the counts on each version are what helps.
+  const { total } = compatibility;
+  const misfits = compatibility.unsupported(state.mcVersion).length;
+  const [picked, setPicked] = useState<boolean | null>(null);
+  const open = picked ?? (misfits > 0 || !!versionsError);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+
+  const noneFits = compatibility.ready && !best ? (total === 1 ? " No stable version does." : " No single version fits them all.") : "";
+  const note = showCounts
+    ? misfits
+      ? (total === 1 ? "The mod you picked has no build for it." : `${misfits} of your ${total} mods ${misfits === 1 ? "has" : "have"} no build for it.`) + noneFits
+      : compatibility.failed
+        ? "Could not check every mod you picked."
+        : !compatibility.ready
+          ? "Checking which of your mods fit…"
+          : `Works with ${total === 1 ? "the mod" : `all ${total} mods`} you picked.`
+    : state.mcVersion === latest
+      ? "The newest stable release. You can change it later; your mods follow."
+      : "You can change it later; your mods follow.";
+  const risk = builder.issues.find((i) => i.tab === "version" && i.level === "warning");
+  const needs = [
+    { icon: MonitorCheck, text: "A computer that stays on while people play" },
+    { icon: MemoryStick, text: `About ${neededMemory(state.server.memory)} GB of free memory on it` },
+    { icon: Terminal, text: "Docker, a free app that runs the server. The kit explains how to install it." },
+  ];
+
   const choose = (version: string) => {
     if (version === state.mcVersion) return;
     const affected = compatibility.unsupported(version);
     if (affected.length) setPending({ version, affected });
     else actions.setVersion(version);
   };
+  /** Picking from the list keeps it open: it must not vanish under the pointer once the mods fit. */
+  const chooseFromList = (version: string) => {
+    setPicked(true);
+    choose(version);
+  };
 
   return (
     <div>
       <StepHeader id="version" />
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <div className="pixel flex flex-col gap-2 card p-4">
-          <p className="flex items-center gap-2 text-sm font-semibold text-muted">
-            <Sparkles aria-hidden className="h-4 w-4 text-copper-ink" />
-            {showCounts ? "Best match for your mods" : "Recommended"}
-          </p>
-          {showCounts && !compatibility.ready ? (
-            <p className="flex items-center gap-2 text-muted"><Loader2 aria-hidden className="h-4 w-4 animate-spin" /> Checking your mods…</p>
-          ) : (
-            <>
-              <p className="display-heading text-3xl font-semibold text-ink">{suggested ?? "—"}</p>
-              <p className="text-sm text-muted">
-                {showCounts
-                  ? best
-                    ? `All ${compatibility.total} of your mods have a build for it.`
-                    : "No single version fits every mod. Pick the one with the most, then swap the others."
-                  : "The newest stable release. Brand-new versions can have fewer mods; you can change this any time."}
+      <div className={cx("grid gap-4", !showCounts && "md:grid-cols-2")}>
+        <section aria-labelledby="your-version" className={cx("pixel flex flex-col gap-4 card p-4 sm:p-6", showCounts && "sm:flex-row sm:items-center sm:justify-between")}>
+          <div className="min-w-0">
+            <h2 id="your-version" className="text-sm font-semibold text-muted">Minecraft version</h2>
+            {state.mcVersion ? (
+              <p className="display-heading mt-1 text-4xl font-semibold text-ink">{state.mcVersion}</p>
+            ) : versionsError ? (
+              <p className="mt-1 text-muted">Pick a version below once the list loads.</p>
+            ) : (
+              <p className="mt-1 flex items-center gap-2 text-muted"><Loader2 aria-hidden className="h-4 w-4 animate-spin" /> Finding the newest version…</p>
+            )}
+            {state.mcVersion && (
+              <p className={cx("mt-1 text-sm", misfits || (showCounts && compatibility.failed) ? "text-gold" : "text-muted")}>
+                {note}{" "}
+                {showCounts && compatibility.failed && (
+                  <button type="button" className={buttonClass("link", "sm", "text-sm")} onClick={() => (actions.retryCompatibility(), toggleRef.current?.focus())}>
+                    {misfits ? "Some could not be checked. Try again" : "Try again"}
+                  </button>
+                )}
               </p>
-              {suggested && suggested !== state.mcVersion && (
-                <Button size="sm" className="mt-1 self-start" onClick={() => choose(suggested)}>
-                  Use {suggested}
-                </Button>
-              )}
-              {suggested === state.mcVersion && (
-                <p className="flex items-center gap-1.5 text-sm font-semibold text-emerald"><Check aria-hidden className="h-4 w-4" /> Selected</p>
-              )}
-            </>
-          )}
-        </div>
-        <div className="pixel flex flex-col gap-2 border-2 border-dashed border-line p-4">
-          <p className="text-sm font-semibold text-muted">Already running a server?</p>
-          <p className="text-sm text-muted">Import its docker-compose.yml to update mods or settings without starting from scratch.</p>
-          <button type="button" onClick={onImport} className={buttonClass("secondary", "sm", "mt-1 self-start")}>
-            <FileUp aria-hidden className="h-4 w-4" /> Import compose file
-          </button>
-        </div>
+            )}
+            {risk && (
+              <p role="status" className="mt-2 flex items-start gap-2 text-sm text-gold">
+                <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> {risk.message}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2 sm:shrink-0">
+            {suggested && suggested !== state.mcVersion && (
+              <Button onClick={() => (choose(suggested), toggleRef.current?.focus())}>
+                <Sparkles aria-hidden className="h-4 w-4 text-copper-ink" /> Use {suggested}
+                <span className="font-normal text-muted">{!showCounts ? "· newest" : total === 1 ? "· fits your mod" : "· fits all your mods"}</span>
+              </Button>
+            )}
+            <button
+              ref={toggleRef}
+              id="choose-version"
+              type="button"
+              aria-expanded={open}
+              aria-controls="version-list"
+              onClick={() => setPicked(!open)}
+              className={buttonClass()}
+            >
+              {open ? "Hide other versions" : "Choose another version"}
+              <ChevronDown aria-hidden className={cx("h-4 w-4 transition-transform", open && "rotate-180")} />
+            </button>
+          </div>
+        </section>
+        {!showCounts && (
+          <section aria-labelledby="needs" className="pixel border-2 border-dashed border-line p-4 sm:p-6">
+            <h2 id="needs" className="text-sm font-semibold text-muted">What you will need</h2>
+            <ul className="mt-2 flex flex-col gap-1.5 text-sm text-muted">
+              {needs.map(({ icon: Icon, text }) => (
+                <li key={text} className="flex items-start gap-2"><Icon aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-copper-ink" /> {text}</li>
+              ))}
+            </ul>
+          </section>
+        )}
       </div>
 
-      <section aria-labelledby="all-versions" className="pixel mt-6 card p-4 sm:p-5">
+      <p className="mt-4 text-sm text-muted">
+        Already running a server?{" "}
+        <button type="button" onClick={onImport} className={buttonClass("link", "sm", "text-sm")}>Import its docker-compose.yml</button>
+      </p>
+
+      <section id="version-list" hidden={!open} aria-labelledby="all-versions" className="pixel mt-6 card p-4 sm:p-5">
         <div className="flex flex-col gap-3">
           <h2 id="all-versions" className="text-lg font-semibold">All versions</h2>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-6">
@@ -123,7 +183,7 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
         </div>
         {showCounts && compatibility.ready && (
           <p className="mt-3 text-sm text-muted">
-            The number on each version is how many of your {compatibility.total} mods support it.
+            {total === 1 ? "1/1 marks the versions your mod supports." : `The number on each version is how many of your ${total} mods support it.`}
           </p>
         )}
 
@@ -155,7 +215,7 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
                       role="radio"
                       aria-checked={selected}
                       aria-label={`${v.version}${v.version === latest ? ", latest release" : ""}${count !== null ? `, ${count} of ${compatibility.total} mods` : ""}`}
-                      onClick={() => choose(v.version)}
+                      onClick={() => chooseFromList(v.version)}
                       className={cx(
                         "pixel flex h-11 items-center justify-between gap-1 px-2.5 font-mono text-[15px] transition",
                         selected ? "btn-selected" : "btn-secondary",

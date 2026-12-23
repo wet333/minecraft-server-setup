@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearApiCache, normalizeSides, resolveDependencies, resolveVersion, searchMods } from "./modrinth";
+import { clearApiCache, normalizeSides, resolveDependencies, resolveVersion, searchMods, splitByBuild } from "./modrinth";
 
 type Route = (url: URL) => unknown;
 
@@ -71,6 +71,28 @@ describe("searchMods", () => {
     ]);
     // Browsing without a query sorts by popularity rather than relevance.
     expect(url.searchParams.get("index")).toBe("downloads");
+  });
+});
+
+describe("searchMods without libraries", () => {
+  it("excludes them in one facet that still lets JEI and Jade through", async () => {
+    const fetchMock = mockFetch(() => ({ hits: [], total_hits: 0 }));
+    await searchMods({ query: "", mcVersion: "1.21.1", hideClientOnly: false, hideLibraries: true, sort: "relevance", offset: 0 });
+    const facets = JSON.parse(new URL(String(fetchMock.mock.calls[0][0])).searchParams.get("facets")!);
+    expect(facets).toContainEqual(["categories!=library", "project_id:u6dRKJwZ", "project_id:nvQzSEkH"]);
+  });
+});
+
+describe("splitByBuild", () => {
+  it("separates mods without a build for the version and keeps the order asked for", async () => {
+    const project = (slug: string) => ({ id: `id-${slug}`, slug, title: slug, client_side: "optional", server_side: "optional" });
+    mockFetch((url) => {
+      if (url.pathname.endsWith("/projects")) return [project("krypton"), project("ferrite-core"), project("lithium")];
+      return url.pathname.includes("krypton") ? [] : [version("v", "release")];
+    });
+    const { fits, without } = await splitByBuild(["lithium", "ferrite-core", "krypton"], "26.4.1");
+    expect(fits.map((p) => p.slug)).toEqual(["lithium", "ferrite-core"]);
+    expect(without.map((p) => p.slug)).toEqual(["krypton"]);
   });
 });
 

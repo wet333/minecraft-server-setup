@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  buildCompose, dependencyReasons, extraPorts, installsOnServer, missingDependencies, pinnedProjects, playerMods,
+  buildCompose, dependencyReasons, extraPorts, gpuModsOnServer, installsOnServer, missingDependencies, pinnedProjects, playerMods,
   recommendMemory, vanillaClientsCanJoin,
 } from "../lib/compose";
+import { asNewServer, confirmPending, handOut, kitPrint, neverRan, riskIssues, runningMods, tickStep } from "../lib/existing";
 import { importCompose } from "../lib/importCompose";
+import { importMods } from "../lib/importMods";
+import { friendMods } from "../lib/kit";
 import {
   fetchFabricGameVersions, fetchFabricGameVersionsOf, fetchProjects, fetchStableFabricLoader, resolveDependencies,
-  resolveVersion, type GameVersion, type ProjectSummary, type SearchHit,
+  resolveVersion, splitByBuild, ApiError, type GameVersion, type SearchHit,
 } from "../lib/modrinth";
-import { readSharedHash } from "../lib/share";
+import { detectOs } from "../lib/download";
+import { badNames, nobodyCanJoin } from "../lib/settings";
+import { encodeShare, openShared, readSharedHash } from "../lib/share";
+import { applyUpdates, type UpdateCheck } from "../lib/updates";
 import {
-  DEFAULT_STATE, randomPassword, toProjectName, usePersistentState,
-  type BuilderState, type SelectedMod, type ServerConfig, type SideOverride, type TabId,
+  DEFAULT_STATE, newMod, newSetup, randomPassword, toProjectName, usePersistentState, withHost,
+  type BuilderState, type Host, type SelectedMod, type ServerConfig, type SideOverride, type TabId,
 } from "../lib/state";
+import { listNames } from "../lib/text";
 
 export interface Issue {
   level: "error" | "warning";
@@ -20,28 +27,15 @@ export interface Issue {
   tab: TabId;
   /** Element to focus when the user follows the issue link. */
   field?: string;
+  /** Picked mods to act on, so the issue can be fixed where it is shown. */
+  mods?: { id: string; title: string }[];
+  /** Resolves by itself in a moment; blocks the export but is nothing to fix. */
+  pending?: boolean;
 }
+
+const refs = (mods: SelectedMod[]) => mods.map((m) => ({ id: m.projectId, title: m.title }));
 
 const TABS: TabId[] = ["version", "mods", "server", "export"];
-
-function newMod(p: Pick<ProjectSummary, "slug" | "title" | "icon_url" | "client_side" | "server_side" | "description"> & { id: string }): SelectedMod {
-  return {
-    projectId: p.id,
-    slug: p.slug,
-    title: p.title,
-    description: p.description ?? "",
-    iconUrl: p.icon_url,
-    clientSide: p.client_side,
-    serverSide: p.server_side,
-    sideOverride: null,
-    status: "pending",
-    resolvedFor: null,
-    versionId: null,
-    versionNumber: null,
-    versionType: null,
-    requiredDeps: [],
-  };
-}
 
 export function portError(port: number) {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? null : "Use a whole number between 1 and 65535.";
@@ -51,26 +45,61 @@ export function nameError(name: string) {
   return toProjectName(name) ? null : "Use at least one letter or number.";
 }
 
-export function issuesFor(state: BuilderState): Issue[] {
+/** The text to import is not a compose file, as opposed to Modrinth not answering. */
+export class FileError extends Error {}
+
+/** `versionsFailed`: the version list did not load, so a missing version will not fill itself in. */
+export function issuesFor(state: BuilderState, versionsFailed = false, versions?: GameVersion[] | null): Issue[] {
   const issues: Issue[] = [];
-  if (!state.mcVersion) issues.push({ level: "error", tab: "version", message: "Pick a Minecraft version." });
+  if (!state.mcVersion)
+    issues.push(versionsFailed
+      ? { level: "error", tab: "version", field: "choose-version", message: "Pick a Minecraft version." }
+      : { level: "error", tab: "version", pending: true, message: "Still finding the newest Minecraft version. This takes a few seconds." });
   if (nameError(state.serverName)) issues.push({ level: "error", tab: "server", field: "server-name", message: "Give the server a name with at least one letter or number." });
   if (portError(state.server.port)) issues.push({ level: "error", tab: "server", field: "port", message: "The port must be a whole number between 1 and 65535." });
-  if (state.mods.some((m) => m.status === "loading" || m.status === "pending"))
-    issues.push({ level: "error", tab: "mods", message: "Still checking mod versions. This takes a few seconds." });
-  for (const { mod, dep } of missingDependencies(state))
-    issues.push({ level: "error", tab: "mods", message: `${mod} needs ${dep}, which has no Fabric build for ${state.mcVersion}. Remove ${mod} or pick another version.` });
+  if (nobodyCanJoin(state)) issues.push({ level: "warning", tab: "server", field: "whitelist", message: "Only listed players can join, but the list is empty. Add your username, or nobody gets in." });
+  for (const list of ["ops", "whitelist"] as const) {
+    // What an imported file has is known to work.
+    const bad = list === "whitelist" && !state.server.whitelistEnabled ? [] : badNames(state.server[list]).filter((name) => !state.carried?.server[list].includes(name));
+    if (bad.length)
+      issues.push({ level: "warning", tab: "server", field: list, message: `${listNames(bad.map((n) => `“${n}”`))} cannot be ${bad.length === 1 ? "a Minecraft username" : "Minecraft usernames"}. They have up to 16 letters without accents, numbers and underscores.` });
+  }
+  // A mod resolved for another version is about to be looked up again; its pinned build is the wrong one.
+  if (state.mods.some((m) => m.status === "loading" || m.status === "pending" || (m.status === "ok" && m.resolvedFor !== state.mcVersion)))
+    issues.push({ level: "error", tab: "mods", pending: true, message: "Still checking mod versions. This takes a few seconds." });
+  for (const { modId, mod, dep } of missingDependencies(state))
+    issues.push({ level: "error", tab: "mods", message: `${mod} needs ${dep}, which has no Fabric build for ${state.mcVersion}. Remove ${mod} or pick another version.`, mods: [{ id: modId, title: mod }] });
+  const gpu = gpuModsOnServer(state);
+  if (gpu.length) {
+    const ids = new Set(gpu.map((p) => p.projectId));
+    const culprits = state.mods.filter((m) => m.status === "ok" && installsOnServer(m) && (ids.has(m.projectId) || m.requiredDeps.some((d) => ids.has(d.id))));
+    const titles = gpu.map((p) => p.title).join(", ");
+    // A library the user never picked means nothing to them; name the mod that brings it in.
+    const subject = culprits.every((m) => ids.has(m.projectId)) ? `${titles} needs` : `${culprits.map((m) => m.title).join(", ")} brings in ${titles}, which needs`;
+    issues.push({ level: "error", tab: "mods", mods: refs(culprits), message: `${subject} a graphics card, which the server container does not have; the server would crash while creating the world. Remove it or set it to players only.` });
+  }
   const failed = state.mods.filter((m) => m.status === "error");
   if (failed.length)
-    issues.push({ level: "error", tab: "mods", message: `Could not check ${failed.map((m) => m.title).join(", ")}. Open the mod and retry, or remove it.` });
+    issues.push({ level: "error", tab: "mods", message: `Could not check ${failed.map((m) => m.title).join(", ")}. Open the mod and retry, or remove it.`, mods: refs(failed) });
   const skipped = state.mods.filter((m) => m.status === "incompatible");
   if (skipped.length)
-    issues.push({ level: "warning", tab: "mods", message: `Left out because they have no build for ${state.mcVersion}: ${skipped.map((m) => m.title).join(", ")}.` });
+    issues.push({ level: "warning", tab: "mods", message: `${skipped.map((m) => m.title).join(", ")} ${skipped.length === 1 ? "has no build" : "have no builds"} for ${state.mcVersion}, so the server starts without ${skipped.length === 1 ? "it" : "them"}.`, mods: refs(skipped) });
   const unknownSide = state.mods.filter((m) => m.status === "ok" && !m.sideOverride && (m.serverSide === "unknown" || m.clientSide === "unknown"));
   if (unknownSide.length)
-    issues.push({ level: "warning", tab: "mods", message: `Modrinth does not say where ${unknownSide.map((m) => m.title).join(", ")} must be installed. Check the mod page and set it in the mod's details.` });
-  return issues;
+    issues.push({ level: "warning", tab: "mods", message: `Modrinth does not say where ${unknownSide.map((m) => m.title).join(", ")} must be installed. Check the mod page and set it in the mod's details.`, mods: refs(unknownSide) });
+  return [...issues, ...riskIssues(state, versions ?? undefined)];
 }
+
+/** Nothing in this setup would be missed if another one took its place. */
+const isUntouched = (s: BuilderState) =>
+  !s.mods.length && !s.deployed && !s.carried && s.serverName === DEFAULT_STATE.serverName &&
+  [DEFAULT_STATE, newSetup()].some(({ server }) =>
+    Object.entries(server).every(([key, value]) => s.server[key as keyof ServerConfig] === value || (key in s.auto && s.auto[key as keyof typeof s.auto])));
+
+/** A setup from a link starts clean: nothing of the server that was here before goes with it. */
+const fromLink = (s: BuilderState, shared: Partial<BuilderState>): BuilderState => ({
+  ...openShared(shared, detectOs()), showSnapshots: s.showSnapshots, eulaAccepted: s.eulaAccepted, tab: "mods",
+});
 
 const tabFromHash = () => {
   const id = location.hash.slice(1) as TabId;
@@ -81,7 +110,8 @@ export function useBuilder() {
   const [state, setState] = usePersistentState();
   const [versions, setVersions] = useState<GameVersion[] | null>(null);
   const [versionsError, setVersionsError] = useState<string | null>(null);
-  const [sharedLoaded, setSharedLoaded] = useState(false);
+  /** A share link that was opened: applied already, waiting for an answer because it would replace a setup, or unreadable. */
+  const [shared, setShared] = useState<{ kind: "opened" } | { kind: "ask"; setup: Partial<BuilderState> } | { kind: "damaged" } | null>(null);
   /** Game versions each selected mod supports, for the compatibility counts. */
   const [support, setSupport] = useState<Record<string, Set<string> | "loading" | "error">>({});
   const inFlight = useRef(new Set<string>());
@@ -97,21 +127,33 @@ export function useBuilder() {
     [setMods],
   );
 
-  // Shared links replace the setup once; a plain #step hash restores the step (browser back works).
+  // A share link opens a setup; a plain #step hash restores the step (browser back works).
   useEffect(() => {
-    const shared = readSharedHash(location.hash);
-    if (shared) {
-      setState((s) => ({ ...s, ...shared, tab: "mods" }));
-      setSharedLoaded(true);
-      history.replaceState(null, "", `${location.pathname}${location.search}#mods`);
-    } else {
+    const follow = () => {
+      const link = readSharedHash(location.hash);
       const tab = tabFromHash();
-      if (tab) setState((s) => ({ ...s, tab }));
-      else history.replaceState(null, "", `${location.pathname}${location.search}#${stateRef.current.tab}`);
-    }
+      if (!link) {
+        if (tab) setState((s) => ({ ...s, tab }));
+        return !!tab;
+      }
+      const s = stateRef.current;
+      if (link === "damaged") setShared({ kind: "damaged" });
+      else if (isUntouched(s)) {
+        setState((now) => fromLink(now, link));
+        setShared({ kind: "opened" });
+        history.replaceState(null, "", `${location.pathname}${location.search}#mods`);
+        return true;
+      }
+      // Your own link needs no question.
+      else if (location.hash.endsWith(`=${encodeShare(s)}`)) setShared(null);
+      else setShared({ kind: "ask", setup: link });
+      return false;
+    };
+    const keepStep = () => history.replaceState(null, "", `${location.pathname}${location.search}#${stateRef.current.tab}`);
+    if (!follow()) keepStep();
+    // Also fires when a link is pasted into the address bar of an open tab.
     const onPop = () => {
-      const tab = tabFromHash();
-      if (tab) setState((s) => ({ ...s, tab }));
+      if (!follow() && location.hash) keepStep();
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -151,47 +193,69 @@ export function useBuilder() {
     for (const mod of state.mods) {
       const key = `${mod.projectId}@${version}`;
       if (mod.resolvedFor === version || mod.status === "error" || inFlight.current.has(key)) continue;
+      // The builds the user updated to, or else the server's own, come back when their version does.
+      const running = stateRef.current.deployed?.mods.find((m) => m.id === mod.projectId)?.build;
+      const settled = [mod.kept, running].find((build) => build?.resolvedFor === version);
+      if (settled) {
+        patchMod(mod.projectId, settled);
+        continue;
+      }
       inFlight.current.add(key);
-      patchMod(mod.projectId, { status: "loading" });
+      // Clearing resolvedFor lets the mod be looked up again if this result is dropped below.
+      patchMod(mod.projectId, { status: "loading", resolvedFor: null });
+      // An answer for a version that is no longer chosen must not overwrite the current one.
+      const current = () => stateRef.current.mcVersion === version;
+      // Nor a build that an import or an undo settled in the meantime.
+      const settle = (patch: Partial<SelectedMod>) =>
+        setMods((mods) => mods.map((m) => (m.projectId === mod.projectId && m.resolvedFor === null ? { ...m, ...patch } : m)));
 
       (async () => {
         try {
           const resolved = await resolveVersion(mod.projectId, version);
           const deps = resolved ? await resolveDependencies(resolved.requiredDepIds, version) : [];
-          patchMod(mod.projectId, {
+          if (current()) settle({
             resolvedFor: version,
             status: resolved ? "ok" : "incompatible",
             versionId: resolved?.id ?? null,
             versionNumber: resolved?.versionNumber ?? null,
             versionType: resolved?.versionType ?? null,
+            published: resolved?.published ?? null,
             requiredDeps: deps,
           });
         } catch {
-          patchMod(mod.projectId, { resolvedFor: version, status: "error" });
+          if (current()) settle({ resolvedFor: version, status: "error" });
         } finally {
           inFlight.current.delete(key);
         }
       })();
     }
-  }, [state.mods, state.mcVersion, patchMod]);
+  }, [state.mods, state.mcVersion, patchMod, setMods]);
 
   // Side data was captured when each mod was added and authors fix it over time; refresh it once
   // per session in one request. Pinned versions are left alone so an existing server never shifts.
   const refreshed = useRef(new Set<string>());
+  const refreshing = useRef(new Set<string>());
   useEffect(() => {
-    const stale = state.mods.map((m) => m.projectId).filter((id) => !refreshed.current.has(id));
+    // Mods from a share link come with their id in the place of the slug, every time one is opened.
+    const stale = state.mods.map((m) => m.projectId === m.slug || !refreshed.current.has(m.projectId) ? m.projectId : "").filter((id) => id && !refreshing.current.has(id));
     if (!stale.length) return;
-    stale.forEach((id) => refreshed.current.add(id));
+    stale.forEach((id) => refreshing.current.add(id));
     fetchProjects(stale)
-      .then((projects) =>
+      .then((projects) => {
+        const found = new Map(projects.map((p) => [p.id, p]));
+        for (const id of stale) {
+          refreshed.current.add(id);
+          // One that Modrinth does not have, or whose slug is its id, would be asked for again and again.
+          if (found.has(id) && found.get(id)!.slug !== id) refreshing.current.delete(id);
+        }
         setMods((mods) =>
           mods.map((m) => {
-            const p = projects.find((x) => x.id === m.projectId);
-            return p ? { ...m, clientSide: p.client_side, serverSide: p.server_side, iconUrl: p.icon_url, title: p.title } : m;
+            const p = found.get(m.projectId);
+            return p ? { ...m, clientSide: p.client_side, serverSide: p.server_side, iconUrl: p.icon_url, title: p.title, slug: p.slug } : m;
           }),
-        ),
-      )
-      .catch(() => stale.forEach((id) => refreshed.current.delete(id)));
+        );
+      })
+      .catch(() => stale.forEach((id) => refreshing.current.delete(id)));
   }, [state.mods, setMods]);
 
   // Learn which game versions each selected mod supports (cached per session).
@@ -210,6 +274,8 @@ export function useBuilder() {
     const ready = state.mods.length > 0 && known.length === state.mods.length;
     return {
       ready,
+      /** Some lookups failed; the rest is still known. */
+      failed: state.mods.some((m) => support[m.projectId] === "error"),
       total: state.mods.length,
       count: (version: string) => known.filter((s) => s.has(version)).length,
       unsupported: (version: string) => state.mods.filter((m) => {
@@ -218,6 +284,13 @@ export function useBuilder() {
       }),
     };
   }, [state.mods, support]);
+
+  /** Puts another setup in the place of this one. Returns a function that brings this one back. */
+  const replace = useCallback((next: BuilderState | ((s: BuilderState) => BuilderState)) => {
+    const before = stateRef.current;
+    setState(next);
+    return () => setState((s) => ({ ...before, tab: s.tab }));
+  }, [setState]);
 
   const actions = useMemo(() => ({
     goTo: (tab: TabId) => {
@@ -230,16 +303,24 @@ export function useBuilder() {
     setShowSnapshots: (showSnapshots: boolean) => setState((s) => ({ ...s, showSnapshots })),
     setServerName: (serverName: string) => setState((s) => ({ ...s, serverName })),
     setEula: (eulaAccepted: boolean) => setState((s) => ({ ...s, eulaAccepted })),
-    patchServer: (patch: Partial<ServerConfig>) => setState((s) => ({ ...s, server: { ...s.server, ...patch } })),
+    /** A setting that someone chose is theirs from then on. */
+    patchServer: (patch: Partial<ServerConfig>) => setState((s) => ({
+      ...s,
+      server: { ...s.server, ...patch },
+      auto: { memory: s.auto.memory && !("memory" in patch), storage: s.auto.storage && !("storage" in patch) },
+    })),
+    setHost: (host: Host) => setState((s) => withHost(s, host)),
+    /** Lets the memory follow the mods and the players again. */
+    autoMemory: () => setState((s) => ({ ...s, auto: { ...s.auto, memory: true } })),
     addMod: (hit: SearchHit) =>
       setMods((mods) => (mods.some((m) => m.projectId === hit.project_id) ? mods : [...mods, newMod({ ...hit, id: hit.project_id })])),
-    /** Adds mods by slug (e.g. a starter pack). Returns how many were new. */
+    /** Adds the mods that have a build for the chosen version (e.g. a starter pack). Returns how many were new and which were left out. */
     addBySlugs: async (slugs: string[]) => {
-      const projects = await fetchProjects(slugs);
+      const { fits, without } = await splitByBuild(slugs, stateRef.current.mcVersion);
       const have = new Set(stateRef.current.mods.map((m) => m.projectId));
-      const fresh = projects.filter((p) => !have.has(p.id));
+      const fresh = fits.filter((p) => !have.has(p.id));
       setMods((mods) => [...mods, ...fresh.filter((p) => !mods.some((m) => m.projectId === p.id)).map(newMod)]);
-      return fresh.length;
+      return { added: fresh.length, without: without.map((p) => p.title) };
     },
     /** Removes a mod and returns a function that puts it back where it was. */
     removeMod: (id: string) => {
@@ -259,48 +340,108 @@ export function useBuilder() {
     },
     setSideOverride: (id: string, sideOverride: SideOverride | null) => patchMod(id, { sideOverride }),
     retryMod: (id: string) => patchMod(id, { status: "pending", resolvedFor: null }),
-    /** Re-resolves every mod to its newest build. Only on request, so an existing server never shifts by itself. */
-    checkForUpdates: () => setMods((mods) => mods.map((m) => ({ ...m, status: "pending", resolvedFor: null }))),
+    /** Applies updates the user chose. Returns a function that brings the earlier versions back. */
+    update: (check: UpdateCheck, chosen: Set<string>, loader: boolean) => {
+      const { mods, loaderVersion } = stateRef.current;
+      setState((s) => applyUpdates(s, check, chosen, loader));
+      return () => setState((s) => ({ ...s, loaderVersion, mods: s.mods.map((m) => mods.find((x) => x.projectId === m.projectId && x.resolvedFor === s.mcVersion) ?? m) }));
+    },
+    /** Remembers the setup whose file left the app, alone or in a kit; later changes are compared with it. */
+    markDeployed: (file: BuilderState, kit = false) => setState((s) => handOut(s, file, kit)),
+    tickGuide: (key: string, done?: boolean) => setState((s) => tickStep(s, key, done)),
+    /** The earlier file was never started, so the last one is for a first start. */
+    neverRan: () => setState(neverRan),
+    /** The user put the last file in place. Returns the undo. */
+    confirmUpdated: () => {
+      const { deployed, pending, guideDone, friendsHave } = stateRef.current;
+      setState(confirmPending);
+      return () => setState((s) => ({ ...s, deployed, pending, guideDone, friendsHave }));
+    },
+    /** The setup is for a new server after all. Returns the undo and the new name. */
+    forgetServer: () => {
+      const { serverName } = asNewServer(stateRef.current);
+      return { serverName, undo: replace(asNewServer) };
+    },
+    openShared: (setup: Partial<BuilderState>) => {
+      setShared(null);
+      history.pushState(null, "", `${location.pathname}${location.search}#mods`);
+      return replace((s) => fromLink(s, setup));
+    },
+    dismissShared: () => setShared(null),
     reset: () =>
-      setState({
-        ...DEFAULT_STATE,
+      replace({
+        ...newSetup(),
         mcVersion: versions?.find((v) => v.stable)?.version ?? "",
-        loaderVersion: state.loaderVersion,
         eulaAccepted: state.eulaAccepted,
       }),
     retryVersions: loadVersions,
-    /** Loads an existing compose file. Returns warnings to show; throws when the file cannot be read. */
-    importFile: async (text: string) => {
-      const { patch, modRefs, warnings } = importCompose(text);
-      const projects: ProjectSummary[] = await fetchProjects(modRefs);
-      const found = new Set(projects.flatMap((p) => [p.id, p.slug]));
-      const missing = modRefs.filter((r) => !found.has(r));
-      if (missing.length) warnings.push(`Not found on Modrinth: ${missing.join(", ")}.`);
-      setState((s) => ({ ...s, ...patch, tab: "mods", mods: projects.map(newMod) }));
-      history.pushState(null, "", `${location.pathname}${location.search}#mods`);
-      return warnings;
+    /** Asks again which versions the mods support, for those whose lookup failed. */
+    retryCompatibility: () => setSupport((s) => Object.fromEntries(Object.entries(s).filter(([, v]) => v !== "error"))),
+    /**
+     * Reads an existing compose file and looks up its mods, without changing anything until `apply`
+     * is called; that returns the undo. Throws a FileError when the text is not a compose file, and
+     * anything else when Modrinth does not answer.
+     */
+    readFile: async (text: string) => {
+      let file: ReturnType<typeof importCompose>;
+      try {
+        file = importCompose(text);
+      } catch (e) {
+        throw new FileError((e as Error).message);
+      }
+      const exact = !!file.patch.mcVersion;
+      // Without a fixed version the image runs the newest release.
+      const mcVersion = file.patch.mcVersion ?? versions?.find((v) => v.stable)?.version ?? stateRef.current.mcVersion;
+      if (!mcVersion) throw new ApiError("The version list has not loaded", 0);
+      const { mods, libraries, warnings } = await importMods(file.modRefs, mcVersion, exact);
+      if (file.versionDoubt)
+        file.warnings.unshift(`${file.versionDoubt} The new file sets ${mcVersion}. If your server is on another version, change it in the Version step.`);
+      const deployed = file.deployed && { ...file.deployed, mods: runningMods({ mods }) };
+      return {
+        mcVersion,
+        mods: mods.length,
+        libraries,
+        /** False when the file is for another image, so only its settings could be used. */
+        server: !!deployed,
+        warnings: [...file.warnings, ...warnings],
+        apply: () => {
+          history.pushState(null, "", `${location.pathname}${location.search}#mods`);
+          return replace((s) => ({
+            ...DEFAULT_STATE, showSnapshots: s.showSnapshots, eulaAccepted: s.eulaAccepted, ...file.patch, mcVersion, mods, deployed, tab: "mods",
+          }));
+        },
+      };
     },
-  }), [setState, setMods, patchMod, versions, state.loaderVersion, state.eulaAccepted, loadVersions]);
+  }), [setState, setMods, patchMod, replace, versions, state.eulaAccepted, loadVersions]);
 
   const derived = useMemo(() => {
     const server = pinnedProjects(state);
     return {
       yaml: buildCompose(state),
-      issues: issuesFor(state),
+      issues: issuesFor(state, !!versionsError, versions),
       serverProjects: server,
       serverModCount: state.mods.filter((m) => m.status === "ok" && installsOnServer(m)).length,
       players: playerMods(state),
+      friends: friendMods(state),
+      /** The last downloaded kit, against this setup. */
+      kit: state.handed === null ? "none" as const : state.handed === kitPrint(state) ? "current" as const : "old" as const,
       vanillaOk: vanillaClientsCanJoin(state),
       ports: extraPorts(state),
       reasons: dependencyReasons(state),
       memoryAdvice: recommendMemory(server.length, state.server.maxPlayers),
       projectName: toProjectName(state.serverName),
     };
-  }, [state]);
+  }, [state, versionsError, versions]);
+
+  // While mods are looked up their number is not final, and the memory would jump back and forth.
+  const { gb } = derived.memoryAdvice;
+  const settled = !state.mods.some((m) => m.status === "loading" || m.status === "pending");
+  useEffect(() => {
+    if (state.auto.memory && settled && state.server.memory !== gb) setState((s) => (s.auto.memory ? { ...s, server: { ...s.server, memory: gb } } : s));
+  }, [state.auto.memory, state.server.memory, settled, gb, setState]);
 
   return {
-    state, versions, versionsError, compatibility, sharedLoaded,
-    dismissShared: () => setSharedLoaded(false), actions, ...derived,
+    state, versions, versionsError, compatibility, shared, actions, ...derived,
   };
 }
 

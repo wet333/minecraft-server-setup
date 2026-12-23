@@ -12,25 +12,25 @@ export const STEPS: StepMeta[] = [
     id: "version",
     label: "Version",
     title: "Pick your world's version",
-    lead: "Only versions the Fabric loader supports are listed. Java and every mod follow this choice.",
+    lead: "Build a modded server to run on your own computer: choose a version, pick mods, download one zip and start it with one command.",
   },
   {
     id: "mods",
     label: "Mods",
     title: "Fill your inventory",
-    lead: "Search Fabric mods on Modrinth. Required dependencies are added and pinned for you.",
+    lead: "Pick the mods you want. The libraries they need are added for you.",
   },
   {
     id: "server",
     label: "Server",
     title: "Tune the server",
-    lead: "Sensible defaults are already set. Change only what you care about.",
+    lead: "Six things to look at. The rest already has sensible values.",
   },
   {
     id: "export",
     label: "Export",
     title: "Craft your server kit",
-    lead: "Check the summary, then download one zip with everything the server and your friends need.",
+    lead: "Everything the server and your friends need, in one zip. Check the summary first.",
   },
 ];
 

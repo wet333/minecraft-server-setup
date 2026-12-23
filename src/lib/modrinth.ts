@@ -37,6 +37,8 @@ export interface ResolvedVersion {
   id: string;
   versionNumber: string;
   versionType: "release" | "beta" | "alpha";
+  /** ISO date. */
+  published: string;
   requiredDepIds: string[];
 }
 
@@ -49,6 +51,7 @@ export interface ProjectSummary {
   client_side: SideSupport;
   server_side: SideSupport;
   environment?: string[];
+  categories?: string[];
 }
 
 export interface ResolvedDependency {
@@ -61,6 +64,8 @@ export interface ResolvedDependency {
   versionId: string | null;
   versionNumber: string | null;
   versionType: string | null;
+  /** Missing in setups saved before updates compared dates. */
+  published?: string | null;
 }
 
 export interface VersionFile {
@@ -127,6 +132,11 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return pending;
 }
 
+/** Makes the next version lookups ask again, so "check for updates" finds what came out since the page loaded. */
+export function forgetVersions() {
+  for (const url of cache.keys()) if (/\/version(s\/loader|\?)/.test(url)) cache.delete(url);
+}
+
 /** Test hook. */
 export function clearApiCache() {
   cache.clear();
@@ -146,10 +156,15 @@ export async function fetchStableFabricLoader(): Promise<string> {
   return stable.version;
 }
 
+/** Mods people pick for themselves although their authors also tag them as libraries: JEI and Jade. */
+const TAGGED_LIBRARY_BUT_PLAYABLE = ["u6dRKJwZ", "nvQzSEkH"];
+
 export async function searchMods(opts: {
   query: string;
   mcVersion: string;
   hideClientOnly: boolean;
+  /** Leave out libraries, which mods pull in by themselves. */
+  hideLibraries?: boolean;
   sort: SortIndex;
   offset: number;
   /** Every listed category must match, as on modrinth.com. */
@@ -163,6 +178,7 @@ export async function searchMods(opts: {
     ["project_type:mod"],
   ];
   if (opts.hideClientOnly) facets.push(["server_side:required", "server_side:optional"]);
+  if (opts.hideLibraries) facets.push(["categories!=library", ...TAGGED_LIBRARY_BUT_PLAYABLE.map((id) => `project_id:${id}`)]);
   for (const c of opts.categories ?? []) facets.push([`categories:${c}`]);
 
   // An empty query sorted by relevance returns noise; show popular mods instead.
@@ -178,29 +194,46 @@ export async function searchMods(opts: {
   return { ...result, hits: result.hits.map(normalizeSides) };
 }
 
-interface ApiVersion {
+export interface ApiVersion {
   id: string;
+  project_id: string;
+  date_published: string;
+  loaders: string[];
+  game_versions: string[];
   version_number: string;
   version_type: "release" | "beta" | "alpha";
   dependencies: { project_id: string | null; dependency_type: string }[];
   files: { url: string; filename: string; primary: boolean; size: number; hashes: { sha1: string; sha512: string } }[];
 }
 
-/** Picks the newest Fabric build of a mod for a game version, preferring releases. */
-export async function resolveVersion(projectId: string, mcVersion: string): Promise<ResolvedVersion | null> {
-  const versions = await getJson<ApiVersion[]>(
-    `${MODRINTH}/project/${projectId}/version?loaders=${enc(["fabric"])}&game_versions=${enc([mcVersion])}`,
-  );
+export const toResolved = (v: ApiVersion): ResolvedVersion => ({
+  id: v.id,
+  versionNumber: v.version_number,
+  versionType: v.version_type,
+  published: v.date_published,
+  requiredDepIds: v.dependencies.filter((d) => d.dependency_type === "required" && d.project_id).map((d) => d.project_id!),
+});
+
+const fabricBuilds = (projectId: string, mcVersion: string) =>
+  getJson<ApiVersion[]>(`${MODRINTH}/project/${projectId}/version?loaders=${enc(["fabric"])}&game_versions=${enc([mcVersion])}`);
+
+/** Builds by their id. Ids Modrinth does not know are left out. */
+export async function fetchVersions(ids: string[]): Promise<Map<string, ApiVersion>> {
+  if (ids.length === 0) return new Map();
+  const versions = await getJson<ApiVersion[]>(`${MODRINTH}/versions?ids=${enc([...new Set(ids)].sort())}`);
+  return new Map(versions.map((v) => [v.id, v]));
+}
+
+/** A Fabric build by its version number, e.g. "0.119.2+1.21.4". */
+export async function findBuild(projectId: string, versionNumber: string, mcVersion: string): Promise<ApiVersion | null> {
+  return (await fabricBuilds(projectId, mcVersion)).find((v) => v.version_number === versionNumber) ?? null;
+}
+
+/** Picks the newest Fabric build of a mod for a game version, preferring releases unless a file asks for less finished ones. */
+export async function resolveVersion(projectId: string, mcVersion: string, channel?: "beta" | "alpha"): Promise<ResolvedVersion | null> {
+  const versions = await fabricBuilds(projectId, mcVersion);
   if (versions.length === 0) return null;
-  const pick = versions.find((v) => v.version_type === "release") ?? versions[0];
-  return {
-    id: pick.id,
-    versionNumber: pick.version_number,
-    versionType: pick.version_type,
-    requiredDepIds: pick.dependencies
-      .filter((d) => d.dependency_type === "required" && d.project_id)
-      .map((d) => d.project_id!),
-  };
+  return toResolved(versions.find((v) => v.version_type === "release" || channel === "alpha" || v.version_type === channel) ?? versions[0]);
 }
 
 /**
@@ -229,6 +262,13 @@ export async function fetchProjects(ids: string[]): Promise<ProjectSummary[]> {
   return projects.map(normalizeSides);
 }
 
+/** Splits projects by whether they have a Fabric build for a game version, keeping the order given. */
+export async function splitByBuild(slugs: string[], mcVersion: string): Promise<{ fits: ProjectSummary[]; without: ProjectSummary[] }> {
+  const projects = (await fetchProjects(slugs)).sort((a, b) => slugs.indexOf(a.slug) - slugs.indexOf(b.slug));
+  const builds = await Promise.all(projects.map((p) => resolveVersion(p.id, mcVersion)));
+  return { fits: projects.filter((_, i) => builds[i]), without: projects.filter((_, i) => !builds[i]) };
+}
+
 /** Every game version a mod has a Fabric build for. */
 export async function fetchFabricGameVersionsOf(projectId: string): Promise<Set<string>> {
   const versions = await getJson<{ game_versions: string[] }[]>(
@@ -239,9 +279,7 @@ export async function fetchFabricGameVersionsOf(projectId: string): Promise<Set<
 
 /** Primary download file of each version, for the players' mods folder. */
 export async function fetchVersionFiles(versionIds: string[]): Promise<VersionFile[]> {
-  if (versionIds.length === 0) return [];
-  const versions = await getJson<ApiVersion[]>(`${MODRINTH}/versions?ids=${enc([...versionIds].sort())}`);
-  return versions.map((v) => {
+  return [...(await fetchVersions(versionIds)).values()].map((v) => {
     const file = v.files.find((f) => f.primary) ?? v.files[0];
     if (!file) throw new Error(`Version ${v.id} has no files`);
     return {
@@ -300,15 +338,16 @@ export async function downloadVersionFiles(
  * Walks required dependencies (including transitive ones) and pins each to a version.
  * The compose lists them explicitly because the Docker image only picks release builds
  * when it expands dependencies itself, and fails on projects that only publish betas.
+ * `known` holds builds already settled, by project id, e.g. those an imported server runs.
  */
-export async function resolveDependencies(rootIds: string[], mcVersion: string): Promise<ResolvedDependency[]> {
+export async function resolveDependencies(rootIds: string[], mcVersion: string, known?: Map<string, ResolvedVersion>): Promise<ResolvedDependency[]> {
   const resolved = new Map<string, ResolvedDependency>();
   let queue = [...new Set(rootIds)];
 
   while (queue.length > 0) {
     const projects = await fetchProjects(queue);
     const next: string[] = [];
-    const results = await Promise.all(projects.map(async (p) => [p, await resolveVersion(p.id, mcVersion)] as const));
+    const results = await Promise.all(projects.map(async (p) => [p, known?.get(p.id) ?? (await resolveVersion(p.id, mcVersion))] as const));
 
     for (const [p, version] of results) {
       resolved.set(p.id, {
@@ -320,6 +359,7 @@ export async function resolveDependencies(rootIds: string[], mcVersion: string):
         versionId: version?.id ?? null,
         versionNumber: version?.versionNumber ?? null,
         versionType: version?.versionType ?? null,
+        published: version?.published ?? null,
       });
       if (version) next.push(...version.requiredDepIds);
     }
@@ -328,7 +368,7 @@ export async function resolveDependencies(rootIds: string[], mcVersion: string):
       if (!resolved.has(id)) {
         resolved.set(id, {
           id, slug: id, title: id, clientSide: "unknown", serverSide: "unknown",
-          versionId: null, versionNumber: null, versionType: null,
+          versionId: null, versionNumber: null, versionType: null, published: null,
         });
       }
     }

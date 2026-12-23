@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import {
-  buildCompose, buildEnvironment, dependencyReasons, javaTagFor, missingDependencies, pinnedProjects, playerMods,
+  buildCompose, buildEnvironment, dependencyReasons, gpuModsOnServer, javaTagFor, missingDependencies, pinnedProjects, playerMods,
   recommendMemory, vanillaClientsCanJoin,
 } from "./compose";
+import { describeServer } from "./existing";
 import { dep, mod, state } from "./fixtures";
 import { DEFAULT_SERVER } from "./state";
 
@@ -81,6 +82,12 @@ describe("buildEnvironment", () => {
   it("skips the pinned loader until it is known", () => {
     expect(buildEnvironment(state({ loaderVersion: "" }))).not.toHaveProperty("FABRIC_LOADER_VERSION");
   });
+
+  it("takes the last mods away with an empty list", () => {
+    expect(buildEnvironment(state())).not.toHaveProperty("MODRINTH_PROJECTS");
+    const had = state({ mods: [mod("lithium")] });
+    expect(buildEnvironment({ ...had, deployed: describeServer(had), mods: [] }).MODRINTH_PROJECTS).toBe("");
+  });
 });
 
 describe("pinnedProjects", () => {
@@ -156,7 +163,8 @@ describe("dependencyReasons", () => {
 
 describe("recommendMemory", () => {
   it.each([
-    [0, 10, 2],
+    [0, 10, 3],
+    [0, 20, 3],
     [12, 10, 4],
     [29, 12, 7],
     [100, 40, 11],
@@ -169,7 +177,7 @@ describe("recommendMemory", () => {
 describe("missingDependencies", () => {
   it("reports required dependencies without a build", () => {
     const s = state({ mods: [mod("voxy-worldgen", { requiredDeps: [dep("voxy", { versionId: null, title: "Voxy" })] })] });
-    expect(missingDependencies(s)).toEqual([{ mod: "voxy-worldgen", dep: "Voxy" }]);
+    expect(missingDependencies(s)).toEqual([{ modId: "voxy-worldgen", mod: "voxy-worldgen", dep: "Voxy" }]);
   });
 });
 
@@ -219,5 +227,17 @@ describe("buildCompose", () => {
     const doc = parse(buildCompose(state({ server: { ...DEFAULT_SERVER, motd: "yes: #1 server", seed: "0123" } })));
     expect(doc.services.mc.environment.MOTD).toBe("yes: #1 server");
     expect(doc.services.mc.environment.SEED).toBe("0123");
+  });
+});
+
+describe("gpuModsOnServer", () => {
+  it("flags GPU-only mods the server would install, also as dependencies", () => {
+    const s = state({ mods: [mod("c2me-ocl"), mod("voxy", { requiredDeps: [dep("c2me-ocl")] }), mod("lithium")] });
+    expect(gpuModsOnServer(s).map((p) => p.slug)).toEqual(["c2me-ocl"]);
+  });
+
+  it("ignores them when they only go to the players", () => {
+    const s = state({ mods: [mod("c2me-ocl", { sideOverride: "client" })] });
+    expect(gpuModsOnServer(s)).toEqual([]);
   });
 });
