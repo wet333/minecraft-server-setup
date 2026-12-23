@@ -58,10 +58,10 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
 
   return (
     <div className="flex flex-col gap-4 p-4">
-      <p className="truncate text-sm text-muted">
-        <span className="font-semibold text-ink">{state.serverName || "Unnamed server"}</span>
-        {" · "}Fabric {state.mcVersion || "—"} · {state.mods.length} picked · {serverProjects.length} on server
-      </p>
+      <div className="text-sm text-muted">
+        <p className="truncate font-semibold text-ink">{state.serverName || "Unnamed server"}</p>
+        <p>Fabric {state.mcVersion || "—"} · {plural(state.mods.length, "mod")} picked</p>
+      </div>
 
       {list ? (
         <ul aria-label="Picked mods" className="flex flex-col gap-1.5">
@@ -71,20 +71,20 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
                 id={sheetRowId(m.projectId)}
                 type="button"
                 onClick={() => onOpenMod(m.projectId)}
-                aria-label={`${m.title}: ${modStatusText(m, state.mcVersion)}. Open details`}
                 className="pixel flex w-full items-center gap-3 bg-slot p-1.5 pr-3 text-left hover:bg-hover"
               >
                 <Slot size="md" badge={slotBadge(m)} aria-hidden><ModIcon url={m.iconUrl} className={m.status === "incompatible" ? "opacity-50 grayscale" : undefined} /></Slot>
                 <span className="min-w-0 flex-1 leading-snug">
                   <span className="block truncate font-semibold">{m.title}</span>
-                  <span className={cx("block text-[13px]", m.status === "incompatible" || m.status === "error" ? "text-gold" : "text-muted")}>{modStatusText(m, state.mcVersion)}</span>
+                  <span className={cx("block text-[13px]", m.status === "error" ? "text-redstone" : m.status === "incompatible" ? "text-gold" : "text-muted")}>{modStatusText(m, state.mcVersion)}</span>
+                  <span className="sr-only">Open details</span>
                 </span>
                 <ChevronRight aria-hidden className="h-4 w-4 shrink-0 text-faint" />
               </button>
             </li>
           ))}
           <li>
-            <Button className="w-full" onClick={() => (onLeave(), actions.goTo("mods"))}><Plus aria-hidden className="h-4 w-4" /> Add mods</Button>
+            <Button className="w-full" onClick={() => (onLeave(), actions.addMore())}><Plus aria-hidden className="h-4 w-4" /> Add mods</Button>
           </li>
         </ul>
       ) : <div>
@@ -107,7 +107,7 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
             </li>
           ))}
           <li>
-            <Slot size="md" aria-label="Add mods" onClick={() => actions.goTo("mods")} className="text-faint hover:text-copper-ink">
+            <Slot size="md" aria-label="Add mods" onClick={actions.addMore} className="text-faint hover:text-copper-ink">
               <Plus aria-hidden className="h-5 w-5" />
             </Slot>
           </li>
@@ -140,7 +140,12 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
             : `Players need ${plural(friends.needed.length, "mod")}${friends.extra.length ? `, and ${friends.extra.length} more ${friends.extra.length === 1 ? "is" : "are"} recommended` : ""}. Your kit includes a folder with them, ready to paste into Minecraft.`}
         </span>
       </div>
-      {state.mods.some((m) => m.status === "incompatible" || m.status === "error") && (
+      {state.mods.some((m) => m.status === "error") && (
+        <p className="-mt-2 flex items-start gap-2 text-sm text-redstone">
+          <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> Some mods could not be checked. Open them to try again.
+        </p>
+      )}
+      {state.mods.some((m) => m.status === "incompatible") && (
         <p className="-mt-2 flex items-start gap-2 text-sm text-gold">
           <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> Some mods are left out. Open them to see why.
         </p>
@@ -152,11 +157,15 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
             Added for you <span className="font-normal text-faint">· {autoDeps.length} required {autoDeps.length === 1 ? "library" : "libraries"}</span>
           </p>
           <ul className="mt-2 flex flex-wrap gap-1.5">
-            {autoDeps.map((d) => (
-              <li key={d.projectId} className="pixel bg-slot px-2 py-0.5 text-[13px] text-muted" title={`Needed by ${(builder.reasons.get(d.projectId) ?? []).join(", ")}`}>
-                {d.title}
-              </li>
-            ))}
+            {autoDeps.map((d) => {
+              const reasons = listNames(builder.reasons.get(d.projectId) ?? []);
+              return (
+                <li key={d.projectId} className="pixel bg-slot px-2 py-0.5 text-[13px] text-muted" title={`Needed by ${reasons}`}>
+                  {/* A tooltip needs something to point with. */}
+                  {d.title}{list && reasons && <span className="text-faint"> · for {reasons}</span>}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
@@ -183,7 +192,7 @@ function ComposeTab({ builder, onDownloadCompose, onCopied, canExport, fill }: {
   return (
     <div className={cx("flex flex-col", fill && "h-full")}>
       <div className="flex items-center gap-1 border-b-2 border-line py-1.5 pr-1.5 pl-3">
-        <span className="mr-auto min-w-0 truncate font-mono text-xs text-faint" title="Updates as you edit">{builder.yaml.trimEnd().split("\n").length} lines, live</span>
+        <span className="mr-auto min-w-0 truncate text-xs text-faint">Updates as you edit</span>
         <CopyButton text={builder.yaml} guard={canExport} onCopied={onCopied} />
         <Button variant="ghost" size="sm" onClick={onDownloadCompose}>
           <Download aria-hidden className="h-4 w-4" /> Download
@@ -250,7 +259,7 @@ export function ServerPanel({ builder, tab, onTab, onClose, onLeave, onOpenMod, 
                   if (e.key === "ArrowLeft") (e.preventDefault(), move(i - 1));
                 }}
                 className={cx(
-                  "pixel flex h-9 min-w-0 items-center gap-1.5 px-2.5 text-sm font-semibold transition",
+                  "pixel flex h-9 min-w-0 items-center gap-1.5 px-2.5 text-sm font-semibold transition max-sm:h-11",
                   t.id === "compose" && "font-mono",
                   selected ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
                 )}
@@ -262,7 +271,7 @@ export function ServerPanel({ builder, tab, onTab, onClose, onLeave, onOpenMod, 
           })}
         </div>
         {onClose && (
-          <button type="button" onClick={onClose} aria-label="Close panel" className={buttonClass("ghost", "sm", "w-9 shrink-0 px-0")}>
+          <button type="button" onClick={onClose} aria-label="Close panel" className={buttonClass("ghost", "icon")}>
             <X aria-hidden className="h-5 w-5" />
           </button>
         )}

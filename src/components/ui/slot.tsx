@@ -43,7 +43,7 @@ export const Slot = forwardRef<HTMLButtonElement, Omit<ComponentProps<"button">,
 export function SlotBadge({ tone, children, label }: { tone: "teal" | "gold" | "redstone" | "copper" | "emerald"; children: ReactNode; label?: string }) {
   const bg = { teal: "bg-sig-teal", gold: "bg-sig-gold", redstone: "bg-sig-redstone", copper: "bg-sig-copper", emerald: "bg-sig-emerald" }[tone];
   return (
-    <span title={label} className={cx("pixel flex h-[18px] min-w-[18px] items-center justify-center px-0.5 text-[11px] font-bold text-sig-glyph ring-2 ring-surface", bg)}>
+    <span aria-hidden title={label} className={cx("pixel flex h-[18px] min-w-[18px] items-center justify-center px-0.5 text-[11px] font-bold text-sig-glyph ring-2 ring-surface", bg)}>
       {children}
     </span>
   );

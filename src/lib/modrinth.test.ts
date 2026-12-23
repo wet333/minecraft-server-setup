@@ -39,6 +39,11 @@ describe("resolveVersion", () => {
     expect(await resolveVersion("a", "1.21.1")).toBeNull();
   });
 
+  it("says in words that an answer broke off", async () => {
+    mockFetch(() => new Response(new ReadableStream({ start: (c) => c.error(new TypeError("network error")) })));
+    await expect(resolveVersion("a", "1.21.1")).rejects.toThrow(/^No answer\./);
+  });
+
   it("retries after a rate limit response", async () => {
     vi.useFakeTimers();
     let calls = 0;

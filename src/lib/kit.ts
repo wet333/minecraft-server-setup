@@ -1,9 +1,9 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
 import { APP_NAME, APP_URL } from "./brand";
-import { backupsPlace, buildCompose, dataSource, extraPorts, hostPort, playerMods, serviceName, type PinnedProject } from "./compose";
+import { backupsPlace, buildCompose, dataSource, extraPorts, hostPort, playerMods, portOr, serviceName, type PinnedProject } from "./compose";
 import { replacesServer, stepsToUpdate } from "./existing";
 import {
-  EVERYDAY_COMMANDS, FRIEND_PATHS, FRIEND_STEPS, PLATFORMS, PRIVATE_NETWORK, TROUBLESHOOTING, forService, friendSteps, joinSteps, startSteps,
+  EVERYDAY_COMMANDS, EVERYDAY_WHERE, FRIEND_PATHS, FRIEND_STEPS, PLATFORMS, PRIVATE_NETWORK, TROUBLESHOOTING, forService, friendSteps, joinSteps, startSteps,
   type GuideStep, type JoinContext,
 } from "./guide";
 import { downloadVersionFiles, fetchVersionFiles, type DownloadProgress } from "./modrinth";
@@ -17,7 +17,8 @@ export function kitNames(state: BuilderState) {
   return {
     project,
     folder: project,
-    zip: `${project}-server.zip`,
+    // "my-server" already says it.
+    zip: /(^|[-_])server$/.test(project) ? `${project}.zip` : `${project}-server.zip`,
     /** Folder inside the kit, and the standalone zip, with the jars players copy into Minecraft. */
     playersFolder: "players",
     playersZip: `${project}-player-mods.zip`,
@@ -42,7 +43,7 @@ export function joinContext(state: BuilderState): JoinContext {
   const { needed, extraNames } = friendMods(state);
   const { playersFolder, instructions } = kitNames(state);
   return {
-    mcVersion: state.mcVersion, host: state.host, port: state.server.port,
+    mcVersion: state.mcVersion, host: state.host, port: portOr(state.server.port),
     extraPorts: extraPorts(state).map((p) => ({ port: hostPort(p.port), label: p.label })),
     needed: needed.length, recommended: extraNames, listed: state.server.whitelistEnabled, hasAdmin: !!state.server.ops.trim(),
     playersFolder, instructions,
@@ -210,7 +211,7 @@ export function buildReadme(state: BuilderState): string {
     lines.push("## What players need", "", `Nothing extra: players can join with plain Minecraft ${state.mcVersion}.`, "");
   }
 
-  lines.push("## Everyday commands", "", "| Command | What it does |", "| --- | --- |");
+  lines.push("## Everyday commands", "", EVERYDAY_WHERE, "", "| Command | What it does |", "| --- | --- |");
   for (const c of EVERYDAY_COMMANDS) lines.push(`| \`${c.command}\` | ${c.what} |`);
   lines.push(
     "",

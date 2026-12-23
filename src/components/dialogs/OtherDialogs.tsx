@@ -17,7 +17,9 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
   onRemove: (id: string, title: string) => void;
 }) {
   const mod = builder.state.mods.find((m) => m.projectId === modId) ?? null;
+  const status = useRef<HTMLParagraphElement>(null);
   const auto = mod ? kindOf({ ...mod, id: mod.projectId, sideOverride: null }) : "server";
+  const unknown = !!mod && auto !== "recommended" && (mod.clientSide === "unknown" || mod.serverSide === "unknown");
   return (
     <Dialog
       open={!!mod}
@@ -40,7 +42,7 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
             <Slot size="lg" aria-hidden><ModIcon url={mod.iconUrl} /></Slot>
             <div className="min-w-0">
               <p className="text-sm text-muted">{mod.description}</p>
-              <p className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-sm">
+              <p ref={status} tabIndex={-1} className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-sm focus:outline-none">
                 {modStatusText(mod, builder.state.mcVersion)}
                 {mod.status === "ok" && mod.versionType !== "release" && <Badge tone="gold">{mod.versionType}</Badge>}
               </p>
@@ -53,7 +55,7 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
           {mod.status === "error" && (
             <div className="pixel flex flex-wrap items-center gap-3 bg-redstone-soft p-3 text-sm text-redstone">
               Could not check this mod with Modrinth.
-              <Button size="sm" onClick={() => builder.actions.retryMod(mod.projectId)}><RefreshCw aria-hidden className="h-4 w-4" /> Retry</Button>
+              <Button size="sm" onClick={() => (builder.actions.retryMod(mod.projectId), status.current?.focus())}><RefreshCw aria-hidden className="h-4 w-4" /> Try again</Button>
             </div>
           )}
           {mod.status === "incompatible" && (
@@ -65,7 +67,11 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
           <div>
             <p id="placement-label" className="font-semibold">Where it is installed</p>
             <p className="mb-2 text-sm text-muted">
-              {auto === "recommended" ? "" : "Modrinth says: "}{PLACEMENT_TEXT[auto].long} {auto === "recommended" ? "Change it if you want it somewhere else." : "Mod pages are sometimes wrong; change it if you know better."}
+              {unknown
+                ? `Modrinth does not say. Unless you choose, it counts as “${PLACEMENT_TEXT[auto].short}”. Check the mod page, then choose below.`
+                : auto === "recommended"
+                  ? `${PLACEMENT_TEXT[auto].long} Change it if you want it somewhere else.`
+                  : `Modrinth says: ${PLACEMENT_TEXT[auto].long} Mod pages are sometimes wrong; change it if you know better.`}
             </p>
             <Segmented<SideOverride | "auto">
               labelledBy="placement-label"
@@ -73,7 +79,7 @@ export function ModDialog({ modId, onClose, builder, onRemove }: {
               value={mod.sideOverride ?? "auto"}
               onChange={(v) => builder.actions.setSideOverride(mod.projectId, v === "auto" ? null : v)}
               options={[
-                { value: "auto", label: auto === "recommended" ? "Recommended" : "As Modrinth says" },
+                { value: "auto", label: auto === "recommended" ? PLACEMENT_TEXT.recommended.short : unknown ? "Not set" : "As Modrinth says" },
                 { value: "both", label: "Server + players" },
                 { value: "server", label: "Server only" },
                 { value: "client", label: "Players only" },
@@ -119,21 +125,24 @@ export function ImportDialog({ open, onClose, builder }: { open: boolean; onClos
     if (result) summary.current?.focus();
   }, [result]);
 
+  // What was pasted stays for the next time, unless it was imported: a stray Escape must not lose it.
   const close = () => {
     run.current++;
-    setText("");
     setBusy(false);
     setError(null);
     setResult(null);
     onClose();
   };
   const start = async () => {
+    if (busy) return;
     const id = ++run.current;
     setBusy(true);
     setError(null);
     try {
       const { apply, ...summary } = await builder.actions.readFile(text);
-      if (id === run.current) setResult({ ...summary, undo: apply() });
+      if (id !== run.current) return;
+      setResult({ ...summary, undo: apply() });
+      setText("");
     } catch (e) {
       if (id !== run.current) return;
       setError(e instanceof FileError
@@ -159,7 +168,7 @@ export function ImportDialog({ open, onClose, builder }: { open: boolean; onClos
         ) : (
           <>
             <Button variant="ghost" onClick={close}>Cancel</Button>
-            <Button variant="primary" onClick={start} disabled={!text.trim() || busy}>
+            <Button variant="primary" onClick={start} disabled={!text.trim()} aria-disabled={busy || undefined}>
               {busy && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />} Import
             </Button>
           </>
@@ -182,12 +191,13 @@ export function ImportDialog({ open, onClose, builder }: { open: boolean; onClos
         </div>
       ) : (
         <div className="flex flex-col gap-3">
-          <label className="pixel flex cursor-pointer items-center justify-center gap-2 border-2 border-dashed border-field p-4 text-sm font-semibold hover:border-copper-line">
-            <FileUp aria-hidden className="h-4 w-4" /> Choose a file
+          <label className="pixel relative flex cursor-pointer items-center justify-center gap-2 border-2 border-dashed border-field p-4 text-sm font-semibold hover:border-copper-line has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-(color:--focus)">
+            <FileUp aria-hidden className="h-4 w-4" /> <span>Choose a file<span className="max-sm:hidden"> or drop it here</span></span>
+            {/* It covers the box, because a file input takes a dropped file by itself. */}
             <input
               type="file"
               accept=".yml,.yaml,text/yaml"
-              className="sr-only"
+              className="absolute inset-0 cursor-pointer opacity-0"
               onChange={async (e) => {
                 const file = e.target.files?.[0];
                 if (file) setText(await file.text());

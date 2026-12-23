@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { asNewServer, compareVersions, confirmPending, describeServer, handOut, kitPrint, neverRan, replacesServer, riskIssues, stepsToUpdate, tickStep } from "./existing";
+import { asNewServer, compareVersions, confirmPending, describeServer, handOut, hasRun, isUpdating, kitPrint, needsUpdate, neverRan, replacesServer, riskIssues, stepsToUpdate, tickStep } from "./existing";
 import { backupsPlace } from "./compose";
 import { importCompose } from "./importCompose";
 import { mod, state } from "./fixtures";
+import { hasStarted } from "./guide";
 import { buildReadme } from "./kit";
 import { DEFAULT_SERVER, DEFAULT_STATE, type BuilderState } from "./state";
 
@@ -43,6 +44,65 @@ describe("riskIssues", () => {
     expect(risks({ ...server, mods: [mod("lithium")] })).toEqual([["mods", expect.stringMatching(/has waystones, .* If it adds blocks/)]]);
     expect(risks({ ...server, mods: [mod("lithium"), mod("waystones", { sideOverride: "client" })] })).toHaveLength(1);
     expect(risks({ ...server, mods: [mod("lithium", { status: "loading" }), mod("waystones", { status: "incompatible" })] })).toEqual([]);
+  });
+});
+
+describe("needsUpdate", () => {
+  const first = state({ serverName: "Friends", mods: [mod("lithium")] });
+  const given = handOut(first, first, true);
+  const started = tickStep(given, "linux:Start the server", true);
+
+  it("has nothing to update until the server that runs gets another file", () => {
+    expect(needsUpdate(first)).toBe(false);
+    expect(needsUpdate(given)).toBe(false);
+    expect(needsUpdate(started)).toBe(false);
+    const changed = { ...started, server: { ...started.server, pvp: false } };
+    expect(needsUpdate(changed)).toBe(true);
+    expect(needsUpdate(handOut(changed, changed, true))).toBe(true);
+  });
+
+  it("knows a server that runs without a ticked start", () => {
+    const changed = { ...given, mods: [] };
+    const waiting = handOut(changed, changed, true);
+    expect(needsUpdate(waiting)).toBe(true);
+    const runs = confirmPending(waiting);
+    expect([hasRun(runs), needsUpdate(runs)]).toEqual([true, false]);
+    const imported = { ...runs, deployed: { ...runs.deployed!, imported: true } };
+    expect(needsUpdate(imported)).toBe(false);
+    expect(needsUpdate({ ...imported, startedPrint: null })).toBe(true);
+  });
+
+  it("takes a start back when it is unticked or never worked", () => {
+    expect(tickStep(started, "linux:Start the server", false).startedPrint).toBeNull();
+    const changed = { ...started, mods: [] };
+    const never = neverRan(handOut(changed, changed, true));
+    expect([hasRun(never), needsUpdate(never), hasStarted(never.guideDone)]).toEqual([false, false, false]);
+  });
+
+  it("stays with the update until friends know about their new mods", () => {
+    const changed = { ...started, mods: [mod("waystones", { clientSide: "required" })] };
+    const runs = confirmPending(handOut(changed, changed, true));
+    expect([needsUpdate(runs), isUpdating(runs)]).toEqual([false, true]);
+    const told = tickStep(runs, "update:Send your friends the new mods", true);
+    expect(isUpdating(handOut({ ...told, mods: [] }, { ...told, mods: [] }, true))).toBe(false);
+  });
+
+  it("keeps a server that runs when one of two ticks is taken off", () => {
+    const both = tickStep(started, "windows:Start the server", true);
+    expect(needsUpdate(tickStep(both, "linux:Start the server", false))).toBe(false);
+    const again = tickStep(tickStep(started, "update:Start the server", true), "update:Start the server", false);
+    expect([hasRun(again), needsUpdate(again)]).toEqual([true, true]);
+  });
+
+  it("does not take the hidden marker for a step", () => {
+    const ticked = tickStep(given, "update:Back up the world", true);
+    expect([isUpdating(ticked), hasRun(ticked)]).toEqual([true, true]);
+    expect(isUpdating(tickStep(ticked, "update:Back up the world", false))).toBe(false);
+  });
+
+  it("forgets the start with the server", () => {
+    expect(started.startedPrint).toBe(kitPrint(started));
+    expect(asNewServer(started).startedPrint).toBeNull();
   });
 });
 

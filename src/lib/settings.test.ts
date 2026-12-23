@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { issuesFor } from "../hooks/useBuilder";
+import { iconError, issuesFor } from "../hooks/useBuilder";
 import { buildCompose } from "./compose";
 import { detectOs } from "./download";
 import { state } from "./fixtures";
@@ -77,10 +77,16 @@ describe("closed rows", () => {
 
 describe("players", () => {
   const about = (server: Partial<BuilderState["server"]>) => issuesFor(fresh({ server: { ...newSetup().server, ...server } })).map((i) => i.message).join();
-  it("warns when a list lets nobody in, but not when you are admin", () => {
+  it("warns when a list lets in nobody, or only you", () => {
     expect(about({ whitelistEnabled: true })).toMatch(/nobody gets in/);
-    expect(about({ whitelistEnabled: true, ops: "Steve" })).toBe("");
+    expect(about({ whitelistEnabled: true, ops: "Steve" })).toMatch(/^Only admins can join/);
     expect(about({ whitelistEnabled: true, whitelist: "Alex" })).toBe("");
+  });
+  it("warns about an icon that is not an address, but not about one from an imported file", () => {
+    expect(about({ iconUrl: "example.com/icon.png" })).toMatch(/not a full web address/);
+    expect(about({ iconUrl: "https://example.com/icon.png" })).toBe("");
+    expect(about({ iconUrl: "${ICON}" })).toBe("");
+    expect(iconError("/data/icon.png", "/data/icon.png")).toBeNull();
   });
   it("spots names that no account can have", () => {
     expect(badNames("Steve, Pérez a-b .Bedrock 069a79f4-44e9-4726-a5be-fca90e38aaf5 ${OPS}")).toEqual(["Pérez", "a-b"]);

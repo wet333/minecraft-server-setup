@@ -70,3 +70,7 @@ export const badNames = (text: string) => words(text).filter((name) => !name.inc
 /** The whitelist is on, and as far as this page knows it lets nobody in. Operators always get in. */
 export const nobodyCanJoin = ({ server: s, carried }: BuilderState) =>
   s.whitelistEnabled && !carried?.server.whitelistEnabled && !words(s.whitelist).length && !words(s.ops).length;
+
+/** The same, but for the admins: friends would be turned away. */
+export const onlyAdminsCanJoin = ({ server: s, carried }: BuilderState) =>
+  s.whitelistEnabled && !carried?.server.whitelistEnabled && !words(s.whitelist).length && words(s.ops).length > 0;

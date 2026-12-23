@@ -1,7 +1,17 @@
 type SaveFilePicker = (opts: {
   suggestedName: string;
   types: { description: string; accept: Record<string, string[]> }[];
-}) => Promise<{ name: string; createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }> }>;
+  startIn?: string;
+}) => Promise<{
+  name: string;
+  createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+  getFile: () => Promise<File>;
+  /** Chromium only. */
+  remove?: () => Promise<void>;
+}>;
+
+/** Where the commands of the guide look for the kit. */
+const START_IN = "downloads";
 
 /**
  * Saves a file. Chromium browsers let the user pick the folder; elsewhere it is a normal download.
@@ -11,7 +21,7 @@ export async function saveFile(name: string, blob: Blob, description: string, ex
   const picker = (window as unknown as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
   if (picker) {
     try {
-      const handle = await picker({ suggestedName: name, types: [{ description, accept: { [blob.type]: extensions } }] });
+      const handle = await picker({ suggestedName: name, startIn: START_IN, types: [{ description, accept: { [blob.type]: extensions } }] });
       const writable = await handle.createWritable();
       await writable.write(blob);
       await writable.close();
@@ -51,19 +61,41 @@ export async function saveGeneratedFile(
   let handle: Awaited<ReturnType<SaveFilePicker>> | null = null;
   if (picker) {
     try {
-      handle = await picker({ suggestedName: name, types: [{ description, accept: { [mime]: extensions } }] });
+      handle = await picker({ suggestedName: name, startIn: START_IN, types: [{ description, accept: { [mime]: extensions } }] });
     } catch (e) {
       if ((e as Error).name === "AbortError") return null;
       // Picker unavailable here; fall back to a normal download below.
     }
   }
-  const blob = await build();
-  if (!blob) return null;
+  /** The save dialog already made an empty file, which looks like a kit that does not open. */
+  const discard = async () => {
+    try {
+      if (handle && (await handle.getFile()).size === 0) await handle.remove?.();
+    } catch {
+      // It stays there, empty.
+    }
+  };
+  let blob: Blob | null;
+  try {
+    blob = await build();
+  } catch (e) {
+    await discard();
+    throw e;
+  }
+  if (!blob) {
+    await discard();
+    return null;
+  }
   if (handle) {
-    const writable = await handle.createWritable();
-    await writable.write(blob);
-    await writable.close();
-    return handle.name;
+    try {
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return handle.name;
+    } catch {
+      // The chosen place cannot be written to; a normal download still can.
+      await discard();
+    }
   }
   return downloadBlob(name, blob);
 }

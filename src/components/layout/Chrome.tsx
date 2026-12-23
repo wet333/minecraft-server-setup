@@ -4,7 +4,7 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { APP_NAME, CONTACT_EMAIL, ISSUES_URL, REPO_URL } from "../../lib/brand";
 import { LEGAL_NOTICE, MODRINTH_URL, STEPS } from "../../lib/content";
 import { plural } from "../../lib/text";
-import type { Busy } from "../steps/ExportStep";
+import { busyProps, type Busy } from "../steps/ExportStep";
 import { buttonClass, cx, useClearPreviewOn } from "../ui/core";
 import { ModIcon, Slot } from "../ui/slot";
 import { modStatusText, slotBadge, type PanelTab } from "./InventoryPanel";
@@ -45,8 +45,11 @@ export function StepNav({ builder }: { builder: Builder }) {
   );
 }
 
+/** Where the keyboard goes when the panel that these open is closed. */
+export const DOCK_COMPOSE = "dock-compose";
 /** The slots go away when the inventory opens beside them, so focus moves here first. */
-const DOCK_INVENTORY = "dock-inventory";
+export const DOCK_INVENTORY = "dock-inventory";
+const PLACES = { wide: 9, medium: 5 };
 
 /**
  * Fixed bar at the bottom of every screen, like the game's hotbar: your mods at a glance,
@@ -61,21 +64,26 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
   onPanel: (tab: PanelTab | null) => void;
   onOpenMod: (id: string) => void;
 }) {
-  const { state, actions, friends, kit, vanillaOk } = builder;
+  const { state, actions, kit, vanillaOk } = builder;
   useClearPreviewOn(state.tab);
-  const wide = useMediaQuery("(min-width: 1024px)");
-  const medium = useMediaQuery("(min-width: 640px)");
+  const wide = useMediaQuery("(min-width: 64rem)");
+  const medium = useMediaQuery("(min-width: 40rem)");
   // On a phone the button with the number of mods does it; with the inventory open the slots would be there twice.
   const slots = medium && !(wide && panel === "inventory");
-  const shown = state.mods.slice(0, wide ? 9 : 5);
+  const places = wide ? PLACES.wide : PLACES.medium;
+  // The last place says how many more there are.
+  const shown = state.mods.slice(0, state.mods.length > places ? places - 1 : places);
   const hidden = state.mods.length - shown.length;
-  const leftOut = state.mods.filter((m) => m.status === "incompatible" || m.status === "error").length;
+  const unchecked = state.mods.filter((m) => m.status === "error").length;
+  const leftOut = state.mods.filter((m) => m.status === "incompatible").length;
+  /** One that could not be checked blocks the kit, so it goes first. */
+  const trouble = unchecked ? { text: `${unchecked} not checked`, tone: "text-redstone" } : leftOut ? { text: `${leftOut} left out`, tone: "text-gold" } : null;
   const index = STEPS.findIndex((s) => s.id === state.tab);
   const next = STEPS[index + 1];
   const toggle = (tab: PanelTab) => onPanel(panel === tab ? null : tab);
 
   return (
-    <div role="region" aria-label="Dock: your mods and the next step" className="fixed inset-x-0 bottom-0 z-30 h-[var(--dock-h)] border-t-2 border-line bg-chrome/95 backdrop-blur-md">
+    <div id="dock" tabIndex={-1} role="region" aria-label="Dock: your mods and the next step" className="focus:outline-none fixed inset-x-0 bottom-0 z-30 h-[var(--dock-h)] border-t-2 border-line bg-chrome/95 backdrop-blur-md">
       <div className="mx-auto flex h-full max-w-[1320px] items-center gap-2 px-3 sm:gap-3 sm:px-6">
         {slots && <ul aria-label="Picked mods" className="flex min-w-0 items-center gap-1 overflow-hidden py-1.5 pr-1.5">
           {shown.map((m) => (
@@ -94,14 +102,14 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
           ))}
           {hidden > 0 && (
             <li>
-              <Slot size="sm" aria-label={`${hidden} more mods. Open inventory`} onClick={() => (document.getElementById(DOCK_INVENTORY)?.focus(), onPanel("inventory"))} className="h-10 w-10">
+              <Slot size="sm" aria-label={`+${hidden} more mods. Open inventory`} onClick={() => (document.getElementById(DOCK_INVENTORY)?.focus(), onPanel("inventory"))} className="h-10 w-10">
                 <span className="font-mono text-xs font-semibold text-muted">+{hidden}</span>
               </Slot>
             </li>
           )}
           {state.mods.length === 0 && (
             <li>
-              <Slot size="sm" aria-label="Add mods" onClick={() => actions.goTo("mods")} className="h-10 w-10 text-faint">
+              <Slot size="sm" aria-label="Add mods" onClick={actions.addMore} className="h-10 w-10 text-faint">
                 <span aria-hidden className="text-lg">+</span>
               </Slot>
             </li>
@@ -112,24 +120,26 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
           id={DOCK_INVENTORY}
           type="button"
           aria-pressed={panel === "inventory"}
-          aria-label={`Inventory: ${plural(state.mods.length, "mod")}${leftOut ? `, ${leftOut} left out` : ""}. ${vanillaOk ? "Plain Minecraft can join" : `Players need ${friends.needed.length}`}`}
           onClick={() => toggle("inventory")}
           className={cx("pixel flex h-11 min-w-0 items-center gap-2.5 px-2.5 text-left leading-tight transition hover:bg-hover", panel === "inventory" && "bg-hover")}
         >
-          <Boxes aria-hidden className={cx("h-4 w-4 shrink-0", panel === "inventory" ? "text-copper-ink" : "text-muted")} />
+          <Boxes aria-hidden className={cx("h-4 w-4 shrink-0 max-[359px]:hidden", panel === "inventory" ? "text-copper-ink" : "text-muted")} />
           <span className="min-w-0">
             <span className="block truncate text-sm font-semibold">
-              {plural(state.mods.length, "mod")}{leftOut > 0 && <span className="text-gold">, {leftOut} left out</span>}
+              <span className="sr-only">Inventory: </span>
+              {plural(state.mods.length, "mod")}{trouble && <span className={cx("max-md:hidden", trouble.tone)}>, {trouble.text}</span>}
             </span>
-            <span className={cx("hidden items-center gap-1 truncate text-xs md:flex", vanillaOk ? "text-emerald" : "text-teal")}>
+            {trouble && <span className={cx("block truncate text-xs md:hidden", trouble.tone)}>{trouble.text}</span>}
+            <span className={cx("items-center gap-1 truncate text-xs max-md:sr-only md:flex", vanillaOk ? "text-emerald" : "text-teal")}>
               {vanillaOk ? <UserCheck aria-hidden className="h-3.5 w-3.5" /> : <Users aria-hidden className="h-3.5 w-3.5" />}
-              {vanillaOk ? "Plain Minecraft can join" : `Players need ${friends.needed.length}`}
+              {vanillaOk ? "Plain Minecraft can join" : "Players need mods too"}
             </span>
           </span>
         </button>
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
+            id={DOCK_COMPOSE}
             type="button"
             aria-pressed={panel === "compose"}
             onClick={() => toggle("compose")}
@@ -147,7 +157,7 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
           {!next && !wide && (kit === "current" ? (
             <button type="button" onClick={onShowGuide} className={buttonClass("primary", "md", "ml-1")}><BookOpen aria-hidden className="h-4 w-4" /> Show the steps</button>
           ) : (
-            <button type="button" onClick={onDownloadKit} disabled={!!busy} className={buttonClass("primary", "md", "ml-1")}>
+            <button type="button" onClick={onDownloadKit} {...busyProps(busy, "kit")} className={buttonClass("primary", "md", "ml-1")}>
               {busy?.kind === "kit" ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> : <FileArchive aria-hidden className="h-4 w-4" />}
               <span aria-live="polite">{busy?.kind === "kit" ? busy.label.replace("Downloading mods", "Mods") : "Download kit"}</span>
             </button>

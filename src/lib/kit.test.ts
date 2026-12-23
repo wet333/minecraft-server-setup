@@ -171,6 +171,12 @@ describe("the way to friends", () => {
     expect(cautions(false)).toEqual([false, true, true]);
     expect(cautions(true)).toEqual([false, false, false]);
   });
+  it("starts with the list of players when only listed ones can join", () => {
+    for (const { id } of FRIEND_PATHS) {
+      expect(friendSteps(id, { ...context(), listed: true })[0].title).toBe("Put your friends on the list");
+      expect(friendSteps(id, { ...context(), listed: false }).map((x) => x.title)).not.toContain("Put your friends on the list");
+    }
+  });
   it("adds a tunnel for the voice chat", () => {
     const steps = friendSteps("tunnel", context({ mods: [mod("simple-voice-chat")] }));
     expect(steps.map((x) => x.title)).toContain("Create another tunnel for Simple Voice Chat");
@@ -182,7 +188,7 @@ describe("the way to friends", () => {
     expect(code).toEqual(["rcon-cli op YourName", expect.stringMatching(/^sed -i/)]);
   });
   it("explains every system while nobody said which one it is", () => {
-    expect(friendSteps("wifi", context({ host: null }))[0].body).toMatch(/ipconfig \(Windows\).*en0 \(macOS\).*hostname -I \(Linux\).*NAS/);
+    expect(friendSteps("wifi", context({ host: null }))[0].body).toMatch(/`ipconfig` \(Windows\).*en0` \(macOS\).*`hostname -I` \(Linux\).*NAS/);
   });
   it("adds the port where friends connect to the server itself", () => {
     expect(friendAddress("wifi", " 192.168.1.20 ", 25570)).toBe("192.168.1.20:25570");

@@ -1,9 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronDown, Dices, ImageOff, Lightbulb, Signal } from "lucide-react";
-import { nameError, portError, type Builder } from "../../hooks/useBuilder";
+import { iconError, nameError, portError, type Builder } from "../../hooks/useBuilder";
 import { FOLDER, backupsPlace, dataSource } from "../../lib/compose";
 import { BACKUP_INTERVALS } from "../../lib/content";
-import { PLATFORMS } from "../../lib/guide";
+import { PLATFORMS, neededMemory } from "../../lib/guide";
 import { ADVANCED, RULES, advancedSummary, changedSettings, hostAdvice, rulesSummary } from "../../lib/settings";
 import type { Difficulty, GameMode, LevelType } from "../../lib/state";
 import { Badge, Button, Field, NumberField, Segmented, Select, TextArea, TextInput, Toggle, buttonClass, cx, describedBy, focusField } from "../ui/core";
@@ -13,16 +13,16 @@ import { StepHeader } from "./VersionStep";
  * Settings that already have a good value: one line that says which, open on request. The fields stay
  * in the page while it is closed, so a link to one of them can open the row and focus it.
  */
-function SettingsRow({ title, summary, changed, problem, children }: { title: string; summary: string; changed: number; problem?: boolean; children: ReactNode }) {
+function SettingsRow({ title, summary, changed, problem, review = 0, children }: { title: string; summary: string; changed: number; problem?: boolean; /** Warnings about settings in here. */ review?: number; children: ReactNode }) {
   // Only how it starts; after that it is the browser's own.
-  const [startsOpen] = useState(!!problem);
+  const [startsOpen] = useState(problem || review > 0);
   return (
     <details open={startsOpen} className="group pixel card">
       <summary className="flex cursor-pointer list-none items-center gap-3 px-4 py-4 sm:px-6">
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span role="heading" aria-level={2} className="text-lg font-semibold">{title}</span>
-            {problem ? <Badge tone="redstone">1 to fix</Badge> : changed > 0 && <Badge>{changed} changed</Badge>}
+            {problem ? <Badge tone="redstone">1 to fix</Badge> : review > 0 ? <Badge tone="gold">{review} to review</Badge> : changed > 0 && <Badge>{changed} changed</Badge>}
           </span>
           <span className="mt-0.5 block text-sm text-muted">{summary}</span>
         </span>
@@ -36,12 +36,11 @@ function SettingsRow({ title, summary, changed, problem, children }: { title: st
 const Column = ({ children }: { children: ReactNode }) => <div className="flex min-w-0 flex-col gap-6">{children}</div>;
 
 /** How the server looks in the game's multiplayer list. */
-function ServerListPreview({ name, motd, icon, players }: { name: string; motd: string; icon: string; players: number }) {
-  const [failed, setFailed] = useState(false);
+function ServerListPreview({ name, motd, icon, players, failed, onFailed }: { name: string; motd: string; icon: string; players: number; failed: boolean; onFailed: () => void }) {
   return (
     <div className="pixel slot flex items-center gap-3 p-2.5" aria-hidden>
       <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-raised">
-        {icon && !failed ? <img src={icon} alt="" className="h-full w-full object-cover" onError={() => setFailed(true)} /> : <ImageOff className="h-5 w-5 text-faint" />}
+        {icon && !failed ? <img src={icon} alt="" className="h-full w-full object-cover" onError={onFailed} /> : <ImageOff className="h-5 w-5 text-faint" />}
       </div>
       <div className="min-w-0 flex-1 font-mono text-[13px] leading-snug">
         <div className="flex justify-between gap-2">
@@ -54,12 +53,23 @@ function ServerListPreview({ name, motd, icon, players }: { name: string; motd: 
   );
 }
 
+const showPort = (port: number) => (Number.isNaN(port) ? "" : String(port));
+/** Only digits: "25,565" is not port 565. */
+const readPort = (text: string) => (/^\d+$/.test(text.trim()) ? Number(text) : NaN);
+
 export function ServerStep({ builder }: { builder: Builder }) {
   const { state, actions, memoryAdvice } = builder;
   const s = state.server;
   const set = actions.patchServer;
   const mount = dataSource(state);
-  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const iconErr = iconError(s.iconUrl, state.carried?.server.iconUrl);
+  // Someone who comes here to fix a field sees what is wrong with it; while typing, only on leaving it.
+  const [touched, setTouched] = useState<Record<string, boolean>>(() => ({ name: !!nameError(state.serverName), icon: !!iconErr }));
+  /** The picture that did not load; another address starts clean. */
+  const [badIcon, setBadIcon] = useState("");
+  const [port, setPort] = useState(showPort(s.port));
+  // An undo can bring another port back while this is open.
+  useEffect(() => setPort((text) => (Object.is(readPort(text), s.port) ? text : showPort(s.port))), [s.port]);
   const touch = (field: string) => setTouched((t) => ({ ...t, [field]: true }));
   const nameErr = touched.name ? nameError(state.serverName) : null;
   const portErr = portError(s.port);
@@ -67,6 +77,19 @@ export function ServerStep({ builder }: { builder: Builder }) {
   const every = BACKUP_INTERVALS.find((b) => b.value === s.backupInterval)?.label ?? `Every ${s.backupInterval}`;
   /** A world in a folder where that goes wrong. A server that exists already has its world there, and moving it is another matter. */
   const badFolder = !state.deployed && mount === FOLDER && (state.host === "windows" || state.host === "nas") ? state.host : null;
+
+  const warnings = (field: string) => builder.issues.filter((i) => i.tab === "server" && i.level === "warning" && i.field === field);
+  /** What the step bar counts as "to review", next to the setting it is about. */
+  const notes = (field: string) => (
+    <div id={`${field}-note`} className="-mt-3 flex flex-col gap-3 empty:hidden">
+      {warnings(field).map((i, n) => (
+        <p key={n} className="flex items-start gap-2 text-sm text-gold">
+          <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> <span className="min-w-0 break-words">{i.message}</span>
+        </p>
+      ))}
+    </div>
+  );
+  const javaNeeds = `Java itself takes about ${neededMemory(0)} GB more.`;
 
   return (
     <div>
@@ -84,12 +107,14 @@ export function ServerStep({ builder }: { builder: Builder }) {
                   onChange={(e) => actions.setServerName(e.target.value)}
                   onBlur={() => touch("name")}
                   aria-invalid={!!nameErr}
-                  aria-describedby={describedBy("server-name", { hint: true, error: nameErr })}
+                  aria-describedby={`${describedBy("server-name", { hint: true, error: nameErr })} server-name-note`}
                 />
               </Field>
+              {notes("server-name")}
               <Field id="ops" label="Your Minecraft username" optional envKey="OPS" hint="Makes you admin, with commands like /gamemode, and always lets you in. For more admins, separate the names with commas.">
-                <TextInput id="ops" placeholder="Steve" autoComplete="off" spellCheck={false} value={s.ops} onChange={(e) => set({ ops: e.target.value })} aria-describedby="ops-hint" />
+                <TextInput id="ops" placeholder="Steve" autoComplete="off" spellCheck={false} value={s.ops} onChange={(e) => set({ ops: e.target.value })} aria-describedby="ops-hint ops-note" />
               </Field>
+              {notes("ops")}
               <Field id="access" label="Who can join" envKey="ENABLE_WHITELIST" hint={s.whitelistEnabled ? "Best when the server can be reached from the internet." : "Fine at home. On the internet, strangers can find it too."}>
                 <Segmented
                   labelledBy="access-label"
@@ -104,9 +129,10 @@ export function ServerStep({ builder }: { builder: Builder }) {
               </Field>
               {s.whitelistEnabled && (
                 <Field id="whitelist" label="Allowed players" envKey="WHITELIST" hint={`Java usernames, separated by commas or new lines.${s.ops.trim() ? " Admins are always allowed." : ""}`}>
-                  <TextArea id="whitelist" placeholder="Alex, Efe" spellCheck={false} value={s.whitelist} onChange={(e) => set({ whitelist: e.target.value })} aria-describedby="whitelist-hint" />
+                  <TextArea id="whitelist" placeholder="Alex, Efe" spellCheck={false} value={s.whitelist} onChange={(e) => set({ whitelist: e.target.value })} aria-describedby="whitelist-hint whitelist-note" />
                 </Field>
               )}
+              {notes("whitelist")}
             </Column>
 
             <Column>
@@ -133,7 +159,7 @@ export function ServerStep({ builder }: { builder: Builder }) {
                 <Field id="memory" label="Memory" envKey="MEMORY">
                   <div className="pixel slot flex items-center gap-3 py-1.5 pr-1.5 pl-3">
                     <p id="memory-value" className="min-w-0 flex-1 text-sm text-muted">
-                      <span className="font-semibold text-ink">{s.memory} GB</span>, set automatically for your mods and players.
+                      <span className="font-semibold text-ink">{s.memory} GB</span> for the game, set automatically for your mods and players. {javaNeeds}
                     </p>
                     <button
                       id="memory"
@@ -152,7 +178,7 @@ export function ServerStep({ builder }: { builder: Builder }) {
                 </Field>
               ) : (
                 <>
-                  <Field id="memory" label="Memory" envKey="MEMORY" hint={memoryAdvice.reason}>
+                  <Field id="memory" label="Memory" envKey="MEMORY" hint={`${memoryAdvice.reason} ${javaNeeds}`}>
                     <NumberField id="memory" value={s.memory} min={1} max={32} unit="GB" onChange={(memory) => set({ memory })} describedBy="memory-hint" />
                   </Field>
                   <div className={cx("-mt-3 flex flex-wrap items-center gap-3 text-sm", memoryAdvice.gb > s.memory && "pixel bg-copper-soft px-3 py-2")}>
@@ -194,7 +220,7 @@ export function ServerStep({ builder }: { builder: Builder }) {
           </div>
         </section>
 
-        <SettingsRow title="World and rules" summary={rulesSummary(state)} changed={changedSettings(state, RULES).length}>
+        <SettingsRow title="World and rules" summary={rulesSummary(state)} changed={changedSettings(state, RULES).length} review={warnings("icon").length}>
           <Column>
             <Field id="mode" label="Game mode" envKey="MODE">
               <Segmented<GameMode>
@@ -232,7 +258,7 @@ export function ServerStep({ builder }: { builder: Builder }) {
             <Field id="seed" label="Seed" optional envKey="SEED" hint="Leave empty for a random world. Only applies when the world is first created.">
               <div className="flex gap-2">
                 <TextInput id="seed" placeholder="Random" value={s.seed} onChange={(e) => set({ seed: e.target.value })} aria-describedby="seed-hint" />
-                <Button aria-label="Random seed" className="w-11 px-0" onClick={() => set({ seed: String(Math.floor(Math.random() * 2 ** 52) - 2 ** 51) })}>
+                <Button aria-label="Random seed" size="icon-md" onClick={() => set({ seed: String(Math.floor(Math.random() * 2 ** 52) - 2 ** 51) })}>
                   <Dices aria-hidden className="h-4 w-4" />
                 </Button>
               </div>
@@ -253,22 +279,33 @@ export function ServerStep({ builder }: { builder: Builder }) {
             <Field id="motd" label="Message of the day" envKey="MOTD" hint="Shown under the name in the multiplayer list.">
               <TextInput id="motd" value={s.motd} maxLength={120} onChange={(e) => set({ motd: e.target.value })} aria-describedby="motd-hint" />
             </Field>
-            <Field id="icon" label="Server icon URL" optional envKey="ICON" hint="A direct link to a square PNG or JPG, downloaded once. Avoid wiki images (Fandom) and Discord links: those sites block the download and the server won't start.">
-              <TextInput id="icon" type="url" placeholder="https://…/icon.png" value={s.iconUrl} onChange={(e) => set({ iconUrl: e.target.value })} aria-describedby="icon-hint" />
+            <Field id="icon" label="Server icon URL" optional envKey="ICON" error={touched.icon ? iconErr : null} hint="A direct link to a square PNG or JPG, downloaded once. Avoid wiki images (Fandom) and Discord links: those sites block the download and the server won't start.">
+              <TextInput id="icon" type="url" placeholder="https://…/icon.png" value={s.iconUrl} onChange={(e) => set({ iconUrl: e.target.value })} onBlur={() => touch("icon")} aria-invalid={touched.icon && !!iconErr} aria-describedby={describedBy("icon", { hint: true, error: touched.icon ? iconErr : null })} />
             </Field>
-            <ServerListPreview name={state.serverName} motd={s.motd} icon={s.iconUrl} players={s.maxPlayers} />
+            <ServerListPreview
+              name={state.serverName} motd={s.motd} icon={iconErr ? "" : s.iconUrl} players={s.maxPlayers}
+              failed={!!badIcon && badIcon === s.iconUrl} onFailed={() => setBadIcon(s.iconUrl)}
+            />
+            {!!badIcon && badIcon === s.iconUrl && !iconErr && (
+              <p role="status" className="-mt-3 flex items-start gap-2 text-sm text-gold">
+                <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> This picture does not load here. Check the link: if the server cannot download it either, it will not start.
+              </p>
+            )}
           </Column>
         </SettingsRow>
 
-        <SettingsRow title="Advanced" summary={advancedSummary(state)} changed={changedSettings(state, ADVANCED).length} problem={!!portErr}>
+        <SettingsRow title="Advanced" summary={advancedSummary(state)} changed={changedSettings(state, ADVANCED).length} problem={!!portErr} review={warnings("storage").length}>
           <Column>
             <Field id="port" label="Port" envKey="ports" error={portErr} hint={`Players connect to your-address:${s.port}. Keep 25565 unless it is taken.`}>
               <TextInput
                 id="port"
                 inputMode="numeric"
                 className="max-w-40 font-mono"
-                value={Number.isNaN(s.port) ? "" : String(s.port)}
-                onChange={(e) => set({ port: e.target.value.trim() === "" ? NaN : Number(e.target.value) })}
+                value={port}
+                onChange={(e) => {
+                  setPort(e.target.value);
+                  set({ port: readPort(e.target.value) });
+                }}
                 aria-invalid={!!portErr}
                 aria-describedby={describedBy("port", { hint: true, error: portErr })}
               />
@@ -289,6 +326,7 @@ export function ServerStep({ builder }: { builder: Builder }) {
                 ]}
               />
             </Field>
+            {notes("storage")}
             {s.backups && (
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field id="backup-interval" label="How often to back up" envKey="BACKUP_INTERVAL">

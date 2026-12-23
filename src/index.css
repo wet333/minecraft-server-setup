@@ -55,14 +55,22 @@
 
   --display-family: "Oxanium Variable", "Atkinson Hyperlegible Next Variable", system-ui, sans-serif;
   /* What stays on screen: the row with the steps. The one with the name scrolls away. */
-  --header-h: 82px;
+  --header-h: 5.125rem;
   /* Bottom dock: 44px controls + padding + 2px border. */
-  --dock-h: 66px;
+  --dock-h: 4.125rem;
 }
 
-@media (min-width: 1024px) {
+/* In rem, like Tailwind's own breakpoints, so that a larger default font moves all of them together. */
+@media (min-width: 64rem) {
   :root {
-    --header-h: 76px;
+    --header-h: 4.75rem;
+  }
+}
+
+/* A very low window (400% zoom, a phone on its side): the steps scroll away with the page. */
+@media (max-height: 30rem) {
+  :root {
+    --header-h: 0px;
   }
 }
 
@@ -120,6 +128,8 @@
     background-image:
       radial-gradient(1200px 500px at 70% -10%, var(--glow), transparent 70%),
       var(--grain);
+    /* One glow at the top; only the grain is a pattern. */
+    background-repeat: no-repeat, repeat;
     background-blend-mode: normal, overlay;
     color: var(--ink);
     font-family: var(--font-sans);
@@ -249,6 +259,37 @@
   .display-heading {
     font-family: var(--font-display);
     letter-spacing: -0.01em;
+  }
+}
+
+/*
+ * Windows high contrast drops backgrounds and shadows, which is how buttons, switches and the chosen
+ * option are drawn. Outside the layers, so that it wins over utilities.
+ */
+@media (forced-colors: active) {
+  .btn-primary,
+  .btn-secondary {
+    border: 1px solid ButtonText;
+  }
+  .btn-selected,
+  [role="tab"][aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .btn-selected:focus-visible,
+  [role="tab"][aria-selected="true"]:focus-visible {
+    outline-width: 4px;
+  }
+  [role="switch"] > [aria-hidden] {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+  [role="switch"][aria-checked="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  [role="switch"][aria-checked="true"] > [aria-hidden] {
+    background: HighlightText;
   }
 }
 

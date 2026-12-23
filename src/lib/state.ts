@@ -159,6 +159,8 @@ export interface BuilderState {
   friendsHave: FriendsHave | null;
   /** Steps of the run guide that were ticked, so it survives a restart to install Docker. */
   guideDone: string[];
+  /** Fingerprint of the file that the server was started with, by the ticks; "" when it runs but not known with which file, null when nobody said that it runs. */
+  startedPrint: string | null;
 }
 
 // Vanilla server.properties defaults; the compose only emits values that differ.
@@ -225,6 +227,7 @@ export const DEFAULT_STATE: BuilderState = {
   handed: null,
   friendsHave: null,
   guideDone: [],
+  startedPrint: null,
 };
 
 /** Docker on Windows is slow with folders and can damage a world in one; stacks on a NAS break on relative paths. */
@@ -290,6 +293,8 @@ export function parseSavedState(raw: string | null): BuilderState {
     if (saved.server && saved.server.memory === undefined && typeof saved.server.maxMemory === "number") {
       server.memory = saved.server.maxMemory;
     }
+    // JSON has no NaN, so a port that was left empty comes back as null.
+    if (typeof server.port !== "number") server.port = NaN;
     delete (server as { initMemory?: number }).initMemory;
     delete (server as { maxMemory?: number }).maxMemory;
     return {
@@ -303,9 +308,9 @@ export function parseSavedState(raw: string | null): BuilderState {
       ...((saved.carried && typeof saved.carried.source !== "string") || !isServer(saved.deployed) || !isServer(saved.pending)
         ? { carried: null, deployed: null, pending: null }
         : {}),
-      // A reload interrupts in-flight lookups, and older saves lack dependency details; queue them again.
+      // A reload interrupts in-flight lookups, failed ones may work now, and older saves lack dependency details; queue them again.
       mods: (Array.isArray(saved.mods) ? saved.mods : []).map((m) =>
-        m.status === "loading" || !Array.isArray(m.requiredDeps) || m.requiredDeps.some((d) => !("clientSide" in d))
+        m.status === "loading" || m.status === "error" || !Array.isArray(m.requiredDeps) || m.requiredDeps.some((d) => !("clientSide" in d))
           ? { ...m, requiredDeps: [], status: "pending", resolvedFor: null }
           : m,
       ),
@@ -324,8 +329,12 @@ function loadState(): BuilderState {
   }
 }
 
-export function usePersistentState() {
-  const [state, setState] = useState<BuilderState>(loadState);
+/** Starts on the step that the address names, so that no other one is shown first. */
+export function usePersistentState(step: TabId | null) {
+  const [state, setState] = useState<BuilderState>(() => {
+    const saved = loadState();
+    return step ? { ...saved, tab: step } : saved;
+  });
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));

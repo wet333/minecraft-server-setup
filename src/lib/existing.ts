@@ -124,6 +124,8 @@ export function handOut(current: BuilderState, file: BuilderState, kit = false):
     handed: kit || (current.handed !== null && playersPart(current.handed) === playersPart(print)) ? print : current.handed,
     friendsHave: file.deployed ? friendsHave(file.deployed, ticks, true) : { mods: next.friends!, version: next.mcVersion },
     guideDone: current.guideDone.filter((key) => !(restart ? key.startsWith("update:") : told.includes(key))),
+    // The start was ticked before there was a file, so it was for this one.
+    ...(!file.deployed && hasStarted(current.guideDone) ? { startedPrint: print } : {}),
   };
   if (!file.deployed || !riskIssues(file).length) return { ...now, deployed: next, pending: null };
   // Files that this one just continues are not worth remembering.
@@ -132,19 +134,29 @@ export function handOut(current: BuilderState, file: BuilderState, kit = false):
 }
 
 /** The user says that the server runs the last file. */
-export const confirmPending = (s: BuilderState): BuilderState =>
-  s.pending
-    ? {
-        ...s,
-        deployed: { ...s.pending, before: undefined },
-        pending: null,
-        friendsHave: toldFriends(s) ? withKit(s) : s.friendsHave && { ...s.friendsHave, version: s.friendsHave.version || s.pending.mcVersion },
-        guideDone: s.guideDone.filter((key) => !key.startsWith("update:")),
-      }
-    : s;
+export function confirmPending(s: BuilderState): BuilderState {
+  if (!s.pending) return s;
+  const deployed = { ...s.pending, before: undefined };
+  const next: BuilderState = {
+    ...s,
+    deployed,
+    pending: null,
+    startedPrint: s.pending.print ?? null,
+    friendsHave: toldFriends(s) ? withKit(s) : s.friendsHave && { ...s.friendsHave, version: s.friendsHave.version || s.pending.mcVersion },
+    guideDone: s.guideDone.filter((key) => !key.startsWith("update:")),
+  };
+  // While friends still have to hear of it, the update is not over: its start is done, and the guide stays on its steps.
+  const news = stepsToUpdate(deployed, next).some((step) => Object.values(FRIEND_STEPS).includes(step.title));
+  return news ? { ...next, guideDone: [...new Set([...s.guideDone, UPDATE_STARTED, AFTER_FILE])] } : next;
+}
 
-/** The user says that no earlier file ever ran, so friends start with the last kit. */
-export const neverRan = (s: BuilderState): BuilderState => ({ ...confirmPending(s), friendsHave: withKit(s) });
+/** The user says that no earlier file ever ran, so friends start with the last kit and a ticked start did not work out. */
+export const neverRan = (s: BuilderState): BuilderState => ({
+  ...confirmPending(s),
+  guideDone: s.guideDone.filter((key) => !key.startsWith("update:") && !hasStarted([key])),
+  friendsHave: withKit(s),
+  startedPrint: null,
+});
 
 /** Whether the last file that left the app is the one for this setup. */
 export const isHandedOut = (s: BuilderState) => (s.pending ?? s.deployed)?.print === kitPrint(s);
@@ -153,8 +165,13 @@ export const isHandedOut = (s: BuilderState) => (s.pending ?? s.deployed)?.print
 export function tickStep(s: BuilderState, key: string, done?: boolean): BuilderState {
   const has = s.guideDone.includes(key);
   if (has === (done ?? !has)) return s;
-  if (has) return { ...s, guideDone: s.guideDone.filter((k) => k !== key) };
+  if (has) {
+    const left = s.guideDone.filter((k) => k !== key);
+    return { ...s, guideDone: left, startedPrint: key === UPDATE_STARTED ? "" : hasStarted([key]) && !hasStarted(left) ? null : s.startedPrint };
+  }
   const next = { ...s, guideDone: [...s.guideDone, key] };
+  // From here on the server runs the last file, so only another one is an update.
+  if (key === UPDATE_STARTED || (!hasStarted(s.guideDone) && hasStarted(next.guideDone))) next.startedPrint = (s.pending ?? s.deployed)?.print ?? null;
   if (key.startsWith("update:")) {
     return isHandedOut(s) ? { ...next, guideDone: [...new Set([...next.guideDone, AFTER_FILE])] } : next;
   }
@@ -164,6 +181,19 @@ export function tickStep(s: BuilderState, key: string, done?: boolean): BuilderS
 
 /** Whether the file for this setup goes to a server that runs, and needs its update steps instead of a first start. */
 export const replacesServer = (s: BuilderState) => !!s.deployed && (s.deployed.imported || riskIssues(s).length > 0);
+
+/** Whether a step to update a server is ticked. */
+export const isUpdating = (s: BuilderState) => s.guideDone.some((key) => key.startsWith("update:") && key !== AFTER_FILE);
+
+/** Whether the user said, by a tick or a confirmation, that a server from here runs. */
+export const hasRun = (s: BuilderState) => hasStarted(s.guideDone) || s.startedPrint !== null || isUpdating(s);
+
+/**
+ * Whether the next thing to do with the kit is to update a server. One that was just started with this
+ * same file has nothing to update: what is left is to join it and to let friends in.
+ */
+export const needsUpdate = (s: BuilderState) =>
+  (!!s.pending || s.startedPrint !== kitPrint(s)) && (replacesServer(s) || (!!s.deployed && hasRun(s)));
 
 /** "family" -> "family-2", "Friends SMP 2" -> "Friends SMP 3" */
 function nextName(name: string) {
@@ -183,6 +213,7 @@ export const asNewServer = (s: BuilderState): BuilderState => ({
   handed: null,
   friendsHave: null,
   guideDone: [],
+  startedPrint: null,
   rconPassword: "",
   serverName: nextName(toProjectName(s.serverName) ? s.serverName : ""),
   // What the old file's variables stood for is not there for another server.

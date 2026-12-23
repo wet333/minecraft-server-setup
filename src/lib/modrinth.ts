@@ -92,16 +92,32 @@ export class ApiError extends Error {
 }
 
 const RETRIES = 3;
+/** After this long without an answer, waiting more does not help. */
+const TIMEOUT = 15_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** GET with retries on rate limiting (429) and server errors, honouring Modrinth's reset header. */
-async function fetchWithRetry(url: string, signal?: AbortSignal): Promise<Response> {
+const noAnswer = () => new ApiError("No answer. Check your internet connection, then try again.", 0);
+
+/** `signal` with a time limit. Browsers that cannot join two signals keep the caller's own. */
+function withLimit(signal: AbortSignal | undefined, timeout: number) {
+  const limit = AbortSignal.timeout(timeout);
+  return signal ? (AbortSignal.any?.([signal, limit]) ?? signal) : limit;
+}
+
+/**
+ * GET with retries on rate limiting (429) and server errors, honouring Modrinth's reset header.
+ * Its errors are sentences to show as they are. An abort by the caller stays an AbortError.
+ */
+async function fetchWithRetry(url: string, signal?: AbortSignal, timeout = TIMEOUT): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
     let res: Response;
     try {
-      res = await fetch(url, { signal });
+      res = await fetch(url, { signal: withLimit(signal, timeout) });
     } catch (e) {
-      if ((e as Error).name === "AbortError" || attempt >= RETRIES) throw e;
+      const { name } = e as Error;
+      if (name === "AbortError") throw e;
+      // A timeout already took long, so it gets one more chance and not three.
+      if (attempt >= (name === "TimeoutError" ? 1 : RETRIES)) throw noAnswer();
       await sleep(500 * 2 ** attempt);
       continue;
     }
@@ -109,7 +125,11 @@ async function fetchWithRetry(url: string, signal?: AbortSignal): Promise<Respon
     const retryable = res.status === 429 || res.status >= 500;
     if (!retryable || attempt >= RETRIES) {
       throw new ApiError(
-        res.status === 429 ? "Modrinth is rate limiting requests. Wait a minute and try again." : `Request failed (${res.status})`,
+        res.status === 429
+          ? "Too many requests. Wait a minute and try again."
+          : res.status >= 500
+            ? "The service has a problem right now. Try again in a few minutes."
+            : `The request was refused (${res.status}).`,
         res.status,
       );
     }
@@ -121,12 +141,18 @@ async function fetchWithRetry(url: string, signal?: AbortSignal): Promise<Respon
 // Responses rarely change within a session, so identical GETs share one request.
 const cache = new Map<string, Promise<unknown>>();
 
+/** The connection can also stop halfway through an answer. */
+const readJson = <T,>(res: Response) =>
+  res.json().catch((e: Error) => {
+    throw e.name === "AbortError" ? e : noAnswer();
+  }) as Promise<T>;
+
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   // Aborted requests must not poison the cache, so only unsignalled calls are cached.
-  if (signal) return (await fetchWithRetry(url, signal)).json() as Promise<T>;
+  if (signal) return readJson<T>(await fetchWithRetry(url, signal));
   const hit = cache.get(url);
   if (hit) return hit as Promise<T>;
-  const pending = fetchWithRetry(url).then((r) => r.json() as Promise<T>);
+  const pending = fetchWithRetry(url).then((r) => readJson<T>(r));
   cache.set(url, pending);
   pending.catch(() => cache.delete(url));
   return pending;
@@ -318,16 +344,36 @@ export async function downloadVersionFiles(
   const out = new Map<string, Uint8Array>();
   const queue = [...files];
   let done = 0;
+  /** One file failed, so there will be no zip: the other downloads end without a word. */
+  let stopped = false;
   onProgress?.({ done, total: files.length });
 
+  const download = async (f: VersionFile) => {
+    if (!DOWNLOAD_HOSTS.has(new URL(f.url).hostname)) throw new ApiError(`${f.filename} is not hosted on Modrinth's CDN.`, 0);
+    try {
+      // The limit also covers the file itself, at 20 KB per second.
+      return new Uint8Array(await (await fetchWithRetry(f.url, undefined, 60_000 + Math.round((f.size || 0) / 20))).arrayBuffer());
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw noAnswer();
+      if (e.status >= 400 && e.status < 500 && e.status !== 429)
+        throw new ApiError(`${f.filename} is no longer on Modrinth (${e.status}). Check for updates, or remove the mod that uses it.`, e.status);
+      throw e;
+    }
+  };
   const worker = async () => {
-    for (let f = queue.shift(); f; f = queue.shift()) {
-      if (!DOWNLOAD_HOSTS.has(new URL(f.url).hostname)) throw new Error(`${f.filename} is not hosted on Modrinth's CDN.`);
-      const data = new Uint8Array(await (await fetchWithRetry(f.url)).arrayBuffer());
-      if ((await sha1Hex(data)) !== f.sha1) throw new Error(`${f.filename} did not match its checksum. Try again.`);
-      // Two mods shipping the same file name would overwrite each other.
-      out.set(out.has(f.filename) ? `${f.versionId}-${f.filename}` : f.filename, data);
-      onProgress?.({ done: ++done, total: files.length });
+    try {
+      for (let f = queue.shift(); f; f = queue.shift()) {
+        const data = await download(f);
+        if ((await sha1Hex(data)) !== f.sha1) throw new ApiError(`${f.filename} did not match its checksum. Try again.`, 0);
+        if (stopped) return;
+        // Two mods shipping the same file name would overwrite each other.
+        out.set(out.has(f.filename) ? `${f.versionId}-${f.filename}` : f.filename, data);
+        onProgress?.({ done: ++done, total: files.length });
+      }
+    } catch (e) {
+      stopped = true;
+      queue.length = 0;
+      throw e;
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker));

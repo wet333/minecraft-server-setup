@@ -12,7 +12,7 @@ import {
   resolveVersion, splitByBuild, ApiError, type GameVersion, type SearchHit,
 } from "../lib/modrinth";
 import { detectOs } from "../lib/download";
-import { badNames, nobodyCanJoin } from "../lib/settings";
+import { badNames, nobodyCanJoin, onlyAdminsCanJoin } from "../lib/settings";
 import { encodeShare, openShared, readSharedHash } from "../lib/share";
 import { applyUpdates, type UpdateCheck } from "../lib/updates";
 import {
@@ -31,6 +31,8 @@ export interface Issue {
   mods?: { id: string; title: string }[];
   /** Resolves by itself in a moment; blocks the export but is nothing to fix. */
   pending?: boolean;
+  /** Asking Modrinth again may be all it takes. */
+  retry?: boolean;
 }
 
 const refs = (mods: SelectedMod[]) => mods.map((m) => ({ id: m.projectId, title: m.title }));
@@ -39,6 +41,17 @@ const TABS: TabId[] = ["version", "mods", "server", "export"];
 
 export function portError(port: number) {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? null : "Use a whole number between 1 and 65535.";
+}
+
+/** An imported file may name a picture inside the container or hold a variable; that is left alone. */
+export function iconError(url: string, carried?: string) {
+  if (!url.trim() || url === carried || url.includes("$")) return null;
+  try {
+    if (/^https?:$/.test(new URL(url).protocol)) return null;
+  } catch {
+    // Not an address at all.
+  }
+  return "Use a full address that starts with https://.";
 }
 
 export function nameError(name: string) {
@@ -58,11 +71,13 @@ export function issuesFor(state: BuilderState, versionsFailed = false, versions?
   if (nameError(state.serverName)) issues.push({ level: "error", tab: "server", field: "server-name", message: "Give the server a name with at least one letter or number." });
   if (portError(state.server.port)) issues.push({ level: "error", tab: "server", field: "port", message: "The port must be a whole number between 1 and 65535." });
   if (nobodyCanJoin(state)) issues.push({ level: "warning", tab: "server", field: "whitelist", message: "Only listed players can join, but the list is empty. Add your username, or nobody gets in." });
+  if (onlyAdminsCanJoin(state)) issues.push({ level: "warning", tab: "server", field: "whitelist", message: "Only admins can join: the list of allowed players is empty. Add your friends' usernames." });
+  if (iconError(state.server.iconUrl, state.carried?.server.iconUrl)) issues.push({ level: "warning", tab: "server", field: "icon", message: "The server icon is not a full web address, so the server would not start. Correct it or leave it empty." });
   for (const list of ["ops", "whitelist"] as const) {
     // What an imported file has is known to work.
     const bad = list === "whitelist" && !state.server.whitelistEnabled ? [] : badNames(state.server[list]).filter((name) => !state.carried?.server[list].includes(name));
     if (bad.length)
-      issues.push({ level: "warning", tab: "server", field: list, message: `${listNames(bad.map((n) => `“${n}”`))} cannot be ${bad.length === 1 ? "a Minecraft username" : "Minecraft usernames"}. They have up to 16 letters without accents, numbers and underscores.` });
+      issues.push({ level: "warning", tab: "server", field: list, message: `${listNames(bad.map((n) => `“${n}”`))} cannot be ${bad.length === 1 ? "a Minecraft username" : "Minecraft usernames"}. Usernames have no spaces or accents: only the letters A to Z, numbers and _, up to 16 characters.` });
   }
   // A mod resolved for another version is about to be looked up again; its pinned build is the wrong one.
   if (state.mods.some((m) => m.status === "loading" || m.status === "pending" || (m.status === "ok" && m.resolvedFor !== state.mcVersion)))
@@ -80,7 +95,7 @@ export function issuesFor(state: BuilderState, versionsFailed = false, versions?
   }
   const failed = state.mods.filter((m) => m.status === "error");
   if (failed.length)
-    issues.push({ level: "error", tab: "mods", message: `Could not check ${failed.map((m) => m.title).join(", ")}. Open the mod and retry, or remove it.`, mods: refs(failed) });
+    issues.push({ level: "error", tab: "mods", retry: true, message: `Could not check ${listNames(failed.map((m) => m.title))}. Try again, or remove ${failed.length === 1 ? "it" : "them"}.`, mods: refs(failed) });
   const skipped = state.mods.filter((m) => m.status === "incompatible");
   if (skipped.length)
     issues.push({ level: "warning", tab: "mods", message: `${skipped.map((m) => m.title).join(", ")} ${skipped.length === 1 ? "has no build" : "have no builds"} for ${state.mcVersion}, so the server starts without ${skipped.length === 1 ? "it" : "them"}.`, mods: refs(skipped) });
@@ -107,7 +122,7 @@ const tabFromHash = () => {
 };
 
 export function useBuilder() {
-  const [state, setState] = usePersistentState();
+  const [state, setState] = usePersistentState(tabFromHash());
   const [versions, setVersions] = useState<GameVersion[] | null>(null);
   const [versionsError, setVersionsError] = useState<string | null>(null);
   /** A share link that was opened: applied already, waiting for an answer because it would replace a setup, or unreadable. */
@@ -192,7 +207,8 @@ export function useBuilder() {
     if (!version) return;
     for (const mod of state.mods) {
       const key = `${mod.projectId}@${version}`;
-      if (mod.resolvedFor === version || mod.status === "error" || inFlight.current.has(key)) continue;
+      // One that failed keeps the version it failed for, so it is asked again only for another one or by hand.
+      if (mod.resolvedFor === version || inFlight.current.has(key)) continue;
       // The builds the user updated to, or else the server's own, come back when their version does.
       const running = stateRef.current.deployed?.mods.find((m) => m.id === mod.projectId)?.build;
       const settled = [mod.kept, running].find((build) => build?.resolvedFor === version);
@@ -292,14 +308,34 @@ export function useBuilder() {
     return () => setState((s) => ({ ...before, tab: s.tab }));
   }, [setState]);
 
+  const goTo = useCallback((tab: TabId) => {
+    setState((s) => ({ ...s, tab }));
+    if (location.hash !== `#${tab}`) history.pushState(null, "", `${location.pathname}${location.search}#${tab}`);
+    window.scrollTo({ top: 0 });
+  }, [setState]);
+
   const actions = useMemo(() => ({
-    goTo: (tab: TabId) => {
-      setState((s) => ({ ...s, tab }));
-      if (location.hash !== `#${tab}`) history.pushState(null, "", `${location.pathname}${location.search}#${tab}`);
-      window.scrollTo({ top: 0 });
+    goTo,
+    /** Opens the Mods step, or shows where to go on when it is open already. */
+    addMore: () => {
+      const here = stateRef.current.tab === "mods";
+      goTo("mods");
+      // After the phone sheet has given focus back.
+      setTimeout(() => document.querySelector<HTMLElement>(here ? "#mod-search" : "main h1")?.focus({ preventScroll: !here }), 50);
     },
-    setVersion: (mcVersion: string, removeIds: string[] = []) =>
-      setState((s) => ({ ...s, mcVersion, mods: s.mods.filter((m) => !removeIds.includes(m.projectId)) })),
+    /** Changes the version, without the mods named. Returns a function that brings both back. */
+    setVersion: (mcVersion: string, removeIds: string[] = []) => {
+      const { mcVersion: was, mods } = stateRef.current;
+      setState((s) => ({ ...s, mcVersion, mods: s.mods.filter((m) => !removeIds.includes(m.projectId)) }));
+      // With the same builds as before, but without undoing what was changed by hand since.
+      return () => setState((s) => {
+        const now = new Map(s.mods.map((m) => [m.projectId, m]));
+        const back = mods
+          .filter((m) => removeIds.includes(m.projectId) || now.has(m.projectId))
+          .map((m) => ({ ...m, sideOverride: (now.get(m.projectId) ?? m).sideOverride }));
+        return { ...s, mcVersion: was, mods: [...back, ...s.mods.filter((m) => !mods.some((x) => x.projectId === m.projectId))] };
+      });
+    },
     setShowSnapshots: (showSnapshots: boolean) => setState((s) => ({ ...s, showSnapshots })),
     setServerName: (serverName: string) => setState((s) => ({ ...s, serverName })),
     setEula: (eulaAccepted: boolean) => setState((s) => ({ ...s, eulaAccepted })),
@@ -353,9 +389,9 @@ export function useBuilder() {
     neverRan: () => setState(neverRan),
     /** The user put the last file in place. Returns the undo. */
     confirmUpdated: () => {
-      const { deployed, pending, guideDone, friendsHave } = stateRef.current;
+      const { deployed, pending, guideDone, friendsHave, startedPrint } = stateRef.current;
       setState(confirmPending);
-      return () => setState((s) => ({ ...s, deployed, pending, guideDone, friendsHave }));
+      return () => setState((s) => ({ ...s, deployed, pending, guideDone, friendsHave, startedPrint }));
     },
     /** The setup is for a new server after all. Returns the undo and the new name. */
     forgetServer: () => {
@@ -368,12 +404,14 @@ export function useBuilder() {
       return replace((s) => fromLink(s, setup));
     },
     dismissShared: () => setShared(null),
-    reset: () =>
-      replace({
+    reset: () => {
+      if (location.hash !== "#version") history.pushState(null, "", `${location.pathname}${location.search}#version`);
+      return replace({
         ...newSetup(),
         mcVersion: versions?.find((v) => v.stable)?.version ?? "",
         eulaAccepted: state.eulaAccepted,
-      }),
+      });
+    },
     retryVersions: loadVersions,
     /** Asks again which versions the mods support, for those whose lookup failed. */
     retryCompatibility: () => setSupport((s) => Object.fromEntries(Object.entries(s).filter(([, v]) => v !== "error"))),
@@ -405,6 +443,7 @@ export function useBuilder() {
         server: !!deployed,
         warnings: [...file.warnings, ...warnings],
         apply: () => {
+          window.scrollTo({ top: 0 });
           history.pushState(null, "", `${location.pathname}${location.search}#mods`);
           return replace((s) => ({
             ...DEFAULT_STATE, showSnapshots: s.showSnapshots, eulaAccepted: s.eulaAccepted, ...file.patch, mcVersion, mods, deployed, tab: "mods",
@@ -412,7 +451,7 @@ export function useBuilder() {
         },
       };
     },
-  }), [setState, setMods, patchMod, replace, versions, state.eulaAccepted, loadVersions]);
+  }), [setState, setMods, patchMod, goTo, replace, versions, state.eulaAccepted, loadVersions]);
 
   const derived = useMemo(() => {
     const server = pinnedProjects(state);

@@ -266,10 +266,13 @@ export function buildEnvironment(state: BuilderState): Record<string, string> {
   return env;
 }
 
+/** What is shown while the port is not a number yet; nothing leaves the app like that. */
+export const portOr = (port: number) => (Number.isInteger(port) ? port : 25565);
+
 export function buildCompose(state: BuilderState): string {
   if (state.carried) return editCompose(state).text;
   const s = state.server;
-  const ports = [`${s.port}:25565/tcp`, ...extraPorts(state).map((p) => p.port)];
+  const ports = [`${portOr(s.port)}:25565/tcp`, ...extraPorts(state).map((p) => p.port)];
   const data = dataSource(state);
   // Compose replaces $NAME in values; a dollar sign in a message or a password is just that.
   const literal = (env: Record<string, string>) => Object.fromEntries(Object.entries(env).map(([k, v]) => [k, escapeValue(v)]));

@@ -32,6 +32,9 @@ export interface GuideContext {
 const DOCKER_DESKTOP = "https://docs.docker.com/desktop/";
 const DOCKER_ENGINE = "https://docs.docker.com/engine/install/";
 
+/** For a file that was saved under a name with spaces. */
+const quoted = (name: string) => (/^[\w.-]+$/.test(name) ? name : `'${name.replaceAll("'", "'\\''")}'`);
+
 /** The heap plus room for Java itself, mods' native memory and the image's tools. */
 export function neededMemory(memory: number) {
   return memory + 2;
@@ -46,7 +49,7 @@ export function startSteps(platform: Platform, c: GuideContext): GuideStep[] {
   };
   const logs: GuideStep = {
     title: "Wait until it is ready",
-    body: 'Watch the log until it says Done (…)! For help, type "help". Press Ctrl+C to stop watching; the server keeps running.',
+    body: "Watch the log until a line says “Done” with a time, like “Done (25.3s)!”. Then press Ctrl+C to stop watching; the server keeps running.",
     code: "docker compose logs -f mc",
   };
 
@@ -77,7 +80,7 @@ export function startSteps(platform: Platform, c: GuideContext): GuideStep[] {
           body: DOCKER_DESKTOP,
           caution: `Docker Desktop gives containers a fixed amount of memory. In Settings → Resources, set Memory to at least ${need} GB, or Java is killed while starting.`,
         },
-        { title: "Unzip the kit", body: "Open Terminal and run:", code: `mkdir -p ~/minecraft && unzip ~/Downloads/${c.zip} -d ~/minecraft\ncd ~/minecraft/${c.folder}` },
+        { title: "Unzip the kit", body: "Open Terminal and run this. If you saved the kit somewhere else, change ~/Downloads.", code: `mkdir -p ~/minecraft && unzip ~/Downloads/${quoted(c.zip)} -d ~/minecraft\ncd ~/minecraft/${c.folder}` },
         run,
         logs,
       ];
@@ -86,9 +89,9 @@ export function startSteps(platform: Platform, c: GuideContext): GuideStep[] {
         {
           title: "Install Docker Engine",
           body: `Includes the Compose plugin. ${DOCKER_ENGINE}`,
-          caution: `Use Docker Engine, not Docker Desktop: Desktop runs containers in a virtual machine with its own memory limit, often below the ${need} GB this server needs. If both are installed, run docker context use default first.`,
+          caution: `Use Docker Engine, not Docker Desktop: Desktop runs containers in a virtual machine with its own memory limit, often below the ${need} GB this server needs. If both are installed, run \`docker context use default\` first.`,
         },
-        { title: "Unzip the kit", body: "In a terminal:", code: `mkdir -p ~/minecraft && unzip ~/Downloads/${c.zip} -d ~/minecraft\ncd ~/minecraft/${c.folder}` },
+        { title: "Unzip the kit", body: "Run this in a terminal. If you saved the kit somewhere else, change ~/Downloads.", code: `mkdir -p ~/minecraft && unzip ~/Downloads/${quoted(c.zip)} -d ~/minecraft\ncd ~/minecraft/${c.folder}` },
         run,
         logs,
       ];
@@ -102,7 +105,7 @@ export function startSteps(platform: Platform, c: GuideContext): GuideStep[] {
               ? "Stacks often break on relative paths like ./data. Choose “Docker volume” storage in the Server step, or replace ./data with an absolute path such as /mnt/user/appdata/" + c.folder + "."
               : undefined,
         },
-        { title: "Deploy it", body: "Deploy the stack, then open the container logs and wait for Done (…)! For help, type \"help\"." },
+        { title: "Deploy it", body: "Deploy the stack, then open the container logs and wait for a line that says “Done” with a time, like “Done (25.3s)!”." },
       ];
   }
 }
@@ -263,7 +266,7 @@ const FIND_ADDRESS: Record<Platform, { body: string; code?: string }> = {
 
 /** For when nobody said what the server runs on. */
 const FIND_ANY_ADDRESS = {
-  body: "On the computer that runs the server, run ipconfig (Windows), ipconfig getifaddr en0 (macOS) or hostname -I (Linux). The address looks like 192.168.1.20. For a NAS, it is the one you open its web page with.",
+  body: "On the computer that runs the server, run `ipconfig` (Windows), `ipconfig getifaddr en0` (macOS) or `hostname -I` (Linux). The address looks like 192.168.1.20. For a NAS, it is the one you open its web page with.",
 };
 
 /** Edits the file where it is, in a folder or in a volume. */
@@ -279,14 +282,24 @@ export function friendAddress(path: FriendPath, address: string, port: number): 
 export function friendSteps(path: FriendPath, c: JoinContext): GuideStep[] {
   const suffix = c.port === 25565 ? "" : ` followed by :${c.port}`;
   const open = c.listed ? undefined : "Right now anyone who finds the address can join. Choose “Only listed players” in the Server step first, and put the new file on the server.";
+  /** Everyone who is not on the list gets turned away, whatever the way in. */
+  const list: GuideStep[] = c.listed
+    ? [{
+        title: "Put your friends on the list",
+        body: `Only listed players can join. For each friend who is not on the list yet, ${c.host === "nas" ? "open the console of the Minecraft container and run this" : "run this in the server's folder"}, with their Minecraft username in the place of NAME.`,
+        code: c.host === "nas" ? "rcon-cli whitelist add NAME" : "docker compose exec mc rcon-cli whitelist add NAME",
+      }]
+    : [];
   switch (path) {
     case "wifi":
       return [
+        ...list,
         { title: "Find the server's address", ...(c.host ? FIND_ADDRESS[c.host] : FIND_ANY_ADDRESS) },
         { title: "Give it to your friends", body: `They add that address${suffix} in Multiplayer → Add Server. If they cannot connect, allow Docker in the firewall of the computer that runs the server.` },
       ];
     case "tunnel":
       return [
+        ...list,
         {
           title: "Install playit on the computer that runs the server",
           body: "It gives your server a public address, and you can start for free. Follow the link it shows to connect the computer to your account. https://playit.gg/download",
@@ -309,6 +322,7 @@ export function friendSteps(path: FriendPath, c: JoinContext): GuideStep[] {
       ];
     case "port":
       return [
+        ...list,
         {
           title: "Open the port on your router",
           body: `Forward ${[`${c.port}/tcp`, ...c.extraPorts.map((p) => p.port)].join(", ")} to the address of the computer that runs the server, such as 192.168.1.20. The router's settings call this port forwarding.`,
@@ -357,7 +371,7 @@ export const TROUBLESHOOTING: Trouble[] = [
   },
   {
     symptom: "The server restarts over and over after changing mods",
-    fix: "Run docker compose logs mc and look for “requires” or “HARD_DEP”. A mod is missing a dependency or does not fit this version. Regenerate the file here; it resolves dependencies for you.",
+    fix: "Run `docker compose logs mc` and look for “requires” or “HARD_DEP”. A mod is missing a dependency or does not fit this version. Regenerate the file here; it resolves dependencies for you.",
   },
   {
     symptom: "Players get “Mismatched mod list”, “Failed to decode packet” or a registry error",
@@ -365,11 +379,11 @@ export const TROUBLESHOOTING: Trouble[] = [
   },
   {
     symptom: "Modrinth answers 429 (rate limited) while the server starts",
-    fix: "Too many downloads in a short time. Wait a minute and run docker compose up -d again.",
+    fix: "Too many downloads in a short time. Wait a minute and run `docker compose up -d` again.",
   },
   {
     symptom: "“You are not white-listed on this server”",
-    fix: "Add the player under “Allowed players” in the Server step and apply the new file, or run docker compose exec mc rcon-cli whitelist add NAME.",
+    fix: "Add the player under “Allowed players” in the Server step and apply the new file, or run `docker compose exec mc rcon-cli whitelist add NAME`.",
   },
   {
     symptom: "The server restarts within seconds with no error, “exitCode: -1” or exit code 137, or the computer slows to a crawl",
@@ -380,8 +394,8 @@ export const TROUBLESHOOTING: Trouble[] = [
   {
     symptom: "“Overworld settings missing” or “Unable to read or access the world gen settings file”",
     fix:
-      "The first start was interrupted before the world was saved, leaving an empty world behind. Fix the reason it stopped, " +
-      "then delete that world with docker compose run --rm --entrypoint rm mc -rf /data/world and start again. Only do this if nobody has played yet.",
+      "The first start was interrupted before the world was saved, leaving an empty world behind. Fix the reason it stopped. " +
+      "Then, only if nobody has played yet, delete that world with `docker compose run --rm --entrypoint rm mc -rf /data/world` and start again.",
   },
   {
     symptom: "“Failed to download icon” and the container restarts",
@@ -392,6 +406,10 @@ export const TROUBLESHOOTING: Trouble[] = [
     fix: "A GPU acceleration mod, such as C2ME's OpenCL add-on, cannot reach a graphics driver inside Docker. Remove it in the Mods step.",
   },
 ];
+
+/** Compose finds the server by the folder it runs in. */
+export const EVERYDAY_WHERE =
+  "Open a terminal in the server's folder, the one with docker-compose.yml, and run these there. On a NAS, use the start, stop and console buttons of its Docker app instead.";
 
 export const EVERYDAY_COMMANDS: { command: string; what: string }[] = [
   { command: "docker compose exec mc rcon-cli", what: "Server console, e.g. op YourName. Type exit to leave." },

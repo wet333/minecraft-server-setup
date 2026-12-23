@@ -16,7 +16,7 @@ image, plus a folder of mods your friends paste into Minecraft to join.
 - **Sorts mods by side**: client-only mods stay off the server and go into the players' mods folder; mods players need are
   flagged; Modrinth's side data can be overridden per mod. Mods that friends can join without but want, such as voice
   chat or JEI, go in their folder as recommended.
-- **Exports a kit** (`<name>-server.zip`): `docker-compose.yml`, a README with steps for Windows, macOS, Linux and
+- **Exports a kit** (`<name>-server.zip`, or `<name>.zip` when the name already ends in "server"): `docker-compose.yml`, a README with steps for Windows, macOS, Linux and
   NAS/Portainer, and a `players/` folder: the jars friends copy into their Minecraft `mods` folder, downloaded from
   Modrinth and checked against its SHA-1, plus `HOW-TO-INSTALL.txt` (Fabric installer, folder per OS, other launchers).
 - **Safe production defaults**: explicit EULA acceptance, `restart: unless-stopped`, a 2-minute stop grace period so the

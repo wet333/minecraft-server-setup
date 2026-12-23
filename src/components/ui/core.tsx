@@ -9,14 +9,19 @@ export function cx(...classes: (string | false | null | undefined)[]) {
 /* ---------- Button ---------- */
 
 type Variant = "primary" | "secondary" | "ghost" | "danger" | "link";
-type Size = "sm" | "md" | "lg";
+/** "icon" and "icon-md" are squares for a button with only an icon, which then needs an aria-label. */
+type Size = "sm" | "md" | "lg" | "icon" | "icon-md";
 
 export function buttonClass(variant: Variant = "secondary", size: Size = "md", extra?: string) {
   return cx(
     "inline-flex items-center justify-center gap-2 font-semibold whitespace-nowrap transition select-none",
     "disabled:cursor-not-allowed disabled:opacity-45",
+    // A button that is working keeps its focus and stays readable, because it says how far it is.
+    "aria-disabled:cursor-progress",
     variant !== "link" && "pixel",
-    variant !== "link" && size === "sm" && "h-9 px-3 text-sm",
+    variant !== "link" && size === "sm" && "h-9 px-3 text-sm max-sm:h-11",
+    size === "icon" && "h-9 w-9 shrink-0 max-sm:h-11 max-sm:w-11",
+    size === "icon-md" && "h-11 w-11 shrink-0",
     variant !== "link" && size === "md" && "h-11 px-4 text-[15px]",
     variant !== "link" && size === "lg" && "h-14 px-6 text-base",
     variant === "primary" && "btn-primary",
@@ -128,20 +133,20 @@ export const describedBy = (id: string, opts: { hint?: boolean; error?: string |
   opts.error ? `${id}-error` : opts.hint ? `${id}-hint` : undefined;
 
 const inputBase =
-  "pixel w-full border-2 border-field bg-raised px-3 text-[16px] text-ink placeholder:text-faint transition " +
+  "pixel border-2 border-field bg-raised px-3 text-[16px] text-ink placeholder:text-faint transition " +
   "hover:border-muted focus:border-copper-line focus:outline-none aria-[invalid=true]:border-redstone";
 
 export function TextInput({ className, ...props }: ComponentProps<"input">) {
-  return <input type="text" {...props} className={cx(inputBase, "h-11", className)} />;
+  return <input type="text" {...props} className={cx(inputBase, "h-11 w-full", className)} />;
 }
 
 export function TextArea({ className, ...props }: ComponentProps<"textarea">) {
-  return <textarea rows={3} {...props} className={cx(inputBase, "resize-y py-2", className)} />;
+  return <textarea rows={3} {...props} className={cx(inputBase, "w-full resize-y py-2", className)} />;
 }
 
-export function Select({ className, children, ...props }: ComponentProps<"select">) {
+export function Select({ className, children, compact, ...props }: ComponentProps<"select"> & { /** As wide as its options, for a toolbar. */ compact?: boolean }) {
   return (
-    <select {...props} className={cx(inputBase, "h-11 cursor-pointer pr-8", className)}>
+    <select {...props} className={cx(inputBase, "cursor-pointer pr-8", compact ? "h-9 w-auto max-sm:h-11" : "h-11 w-full", className)}>
       {children}
     </select>
   );
@@ -160,12 +165,13 @@ export function Toggle({ id, label, hint, checked, onChange, envKey }: {
   const { setActive } = usePreview();
   return (
     <div
-      className="flex items-start justify-between gap-4 py-1"
+      className={cx("flex justify-between gap-4 py-1", hint ? "items-start" : "items-center")}
       onPointerEnter={() => envKey && setActive([envKey])}
       onPointerLeave={() => envKey && setActive([])}
     >
       <div className="min-w-0">
         <label htmlFor={id} className="cursor-pointer text-[15px] font-semibold text-ink">{label}</label>
+        {envKey && <code className="ml-2 font-mono text-xs text-faint">{envKey}</code>}
         {hint && <p id={`${id}-hint`} className="text-sm text-muted">{hint}</p>}
       </div>
       <button
@@ -178,7 +184,10 @@ export function Toggle({ id, label, hint, checked, onChange, envKey }: {
         onFocus={() => envKey && setActive([envKey])}
         onBlur={() => envKey && setActive([])}
         className={cx(
-          "pixel relative mt-0.5 h-7 w-[52px] shrink-0 border-2 transition",
+          "pixel relative h-7 w-[52px] shrink-0 border-2 transition",
+          // A finger gets 44px; the switch itself stays small.
+          "after:absolute after:-inset-2.5 after:content-['']",
+          hint && "mt-0.5",
           checked ? "border-copper bg-copper" : "slot border-field",
         )}
       >
@@ -197,6 +206,9 @@ export function Toggle({ id, label, hint, checked, onChange, envKey }: {
 
 /* ---------- Segmented control (radio group) ---------- */
 
+/** On phones four options are two and two: three and one leaves the last one stretched over a row. */
+export const segmentRows = (count: number) => (count === 4 ? "grid grid-cols-2 sm:flex sm:flex-wrap" : "flex flex-wrap");
+
 export function Segmented<T extends string>({ value, options, onChange, labelledBy, describedBy: describedById, size = "md" }: {
   /** Null while nothing is chosen. */
   value: T | null;
@@ -213,7 +225,7 @@ export function Segmented<T extends string>({ value, options, onChange, labelled
     refs.current[next]?.focus();
   };
   return (
-    <div role="radiogroup" aria-labelledby={labelledBy} aria-describedby={describedById} className="pixel flex flex-wrap gap-1 bg-slot p-1 slot">
+    <div role="radiogroup" aria-labelledby={labelledBy} aria-describedby={describedById} className={cx("pixel slot gap-1 bg-slot p-1", segmentRows(options.length))}>
       {options.map((o, i) => {
         const selected = o.value === value;
         return (
@@ -234,7 +246,8 @@ export function Segmented<T extends string>({ value, options, onChange, labelled
             }}
             className={cx(
               "pixel min-w-fit flex-1 px-3 font-semibold transition",
-              size === "md" ? "h-9 text-[15px]" : "h-8 text-sm",
+              size === "md" ? "h-9 text-[15px]" : "h-8 text-sm leading-tight",
+              "max-sm:h-11",
               selected ? "btn-selected" : "text-muted hover:bg-hover hover:text-ink",
             )}
           >
@@ -281,7 +294,7 @@ export function NumberField({ id, value, onChange, min, max, step = 1, unit, lab
         className="h-6 w-full cursor-pointer accent-[var(--copper)]"
         tabIndex={-1}
       />
-      <div className="pixel flex h-11 shrink-0 items-center border-2 border-field bg-raised pr-2 focus-within:border-copper-line hover:border-muted">
+      <div className="pixel flex h-11 shrink-0 items-center border-2 border-field bg-raised pr-2 not-focus-within:hover:border-muted focus-within:border-copper-line">
         <input
           id={id}
           inputMode="numeric"
@@ -325,6 +338,8 @@ export function Dialog({ open, onClose, title, description, children, footer, si
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  /** Selecting text and letting go outside is not a click on the backdrop. */
+  const pressed = useRef(false);
   const hostToasts = useContext(ToastHostContext);
   useEffect(() => {
     const d = ref.current;
@@ -339,7 +354,10 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       aria-labelledby={titleId}
       // The event comes a frame late: only Escape closes a dialog that should be open, and by then it may be open again.
       onClose={() => open && !ref.current?.open && onClose()}
-      onClick={(e) => e.target === ref.current && onClose()}
+      onPointerDown={(e) => {
+        pressed.current = e.target === ref.current;
+      }}
+      onClick={(e) => pressed.current && e.target === ref.current && onClose()}
       className={cx(
         "pixel m-auto max-h-[min(88vh,900px)] w-[calc(100vw-1.5rem)] overflow-hidden card p-0 text-ink",
         "backdrop:bg-black/60 backdrop:backdrop-blur-[2px]",
@@ -349,17 +367,18 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       )}
     >
       {open && (
-        <div className="flex max-h-[min(88vh,900px)] flex-col">
-          <div className="flex items-start justify-between gap-4 border-b-2 border-line px-5 py-4">
-            <div>
-              <h2 id={titleId} className="display-heading text-xl font-semibold">{title}</h2>
-              {description && <p className="mt-1 text-sm text-muted">{description}</p>}
+        // In a very low window everything scrolls together, or the buttons would be out of reach.
+        <div className="flex max-h-[min(88vh,900px)] flex-col [@media(max-height:22rem)]:overflow-y-auto">
+          <div className={cx("flex justify-between gap-4 border-b-2 border-line px-5 py-4", description ? "items-start" : "items-center")}>
+            <div className="min-w-0">
+              <h2 id={titleId} className="display-heading text-xl font-semibold break-words">{title}</h2>
+              {description && <p className="mt-1 text-sm break-words text-muted">{description}</p>}
             </div>
-            <button type="button" onClick={onClose} className={buttonClass("ghost", "sm", "w-9 px-0")} aria-label="Close">
-              <X className="h-5 w-5" />
+            <button type="button" onClick={onClose} className={buttonClass("ghost", "icon", "-mr-2")} aria-label="Close">
+              <X aria-hidden className="h-5 w-5" />
             </button>
           </div>
-          <div className="overflow-y-auto px-5 py-5">{children}</div>
+          <div className="overflow-y-auto px-5 py-5 [@media(max-height:22rem)]:shrink-0 [@media(max-height:22rem)]:overflow-visible">{children}</div>
           {footer && <div className="flex flex-wrap justify-end gap-2 border-t-2 border-line px-5 py-3">{footer}</div>}
         </div>
       )}
@@ -381,6 +400,45 @@ export const useToast = () => useContext(ToastContext);
 /** An open dialog covers the page and makes the rest of it inert, so messages move into the dialog. Returns the way back. */
 const ToastHostContext = createContext<(dialog: HTMLElement) => () => void>(() => () => {});
 
+/** One message. It waits while someone points at it or has the keyboard on it, and long ones stay longer. */
+function ToastCard({ toast: t, onDone }: { toast: ToastItem; onDone: (id: number) => void }) {
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    if (held) return;
+    const timer = setTimeout(() => onDone(t.id), Math.max(t.action ? 12_000 : 4000, t.message.length * 70));
+    return () => clearTimeout(timer);
+  }, [held, t, onDone]);
+  return (
+    <div
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={() => setHeld(false)}
+      className="pixel pointer-events-auto flex max-w-md items-center gap-3 border-2 border-line bg-tooltip px-4 py-2.5 text-sm text-ink shadow-lg anim-pop"
+    >
+      <span className="min-w-0 break-words">{t.message}</span>
+      {t.action && (
+        <button
+          type="button"
+          onClick={(e) => {
+            const dialog = e.currentTarget.closest("dialog");
+            t.action!.onClick();
+            onDone(t.id);
+            // The button goes away with the message; keep the keyboard on the page, or in the dialog that covers it.
+            setTimeout(() => {
+              if (document.activeElement !== document.body) return;
+              (dialog?.open ? dialog.querySelector("button") : document.getElementById("main"))?.focus({ preventScroll: true });
+            }, 50);
+          }}
+          className="-my-2.5 -mr-2 min-h-11 shrink-0 px-2 font-semibold text-copper-ink underline underline-offset-2"
+        >
+          {t.action.label}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
   const [dialogs, setDialogs] = useState<HTMLElement[]>([]);
@@ -392,34 +450,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const show = useCallback((t: Omit<ToastItem, "id">) => {
     const id = nextId.current++;
     setItems((list) => [...list.slice(-2), { ...t, id }]);
-    setTimeout(() => setItems((list) => list.filter((x) => x.id !== id)), t.action ? 8000 : 4000);
   }, []);
+  const done = useCallback((id: number) => setItems((list) => list.filter((x) => x.id !== id)), []);
+  const region = (list: ToastItem[]) => (
+    <div
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--dock-h)+12px)] z-50 flex flex-col items-center gap-2 px-4"
+    >
+      {list.map((t) => <ToastCard key={t.id} toast={t} onDone={done} />)}
+    </div>
+  );
+  const dialog = dialogs.at(-1);
   return (
     <ToastContext.Provider value={show}>
       <ToastHostContext.Provider value={host}>{children}</ToastHostContext.Provider>
-      {createPortal(<div
-        role="status"
-        aria-live="polite"
-        className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--dock-h)+12px)] z-50 flex flex-col items-center gap-2 px-4"
-      >
-        {items.map((t) => (
-          <div key={t.id} className="pixel pointer-events-auto flex max-w-md items-center gap-3 border-2 border-line bg-tooltip px-4 py-2.5 text-sm text-white shadow-lg anim-pop">
-            <span>{t.message}</span>
-            {t.action && (
-              <button
-                type="button"
-                onClick={() => {
-                  t.action!.onClick();
-                  setItems((list) => list.filter((x) => x.id !== t.id));
-                }}
-                className="font-semibold text-[#f09a6a] underline underline-offset-2"
-              >
-                {t.action.label}
-              </button>
-            )}
-          </div>
-        ))}
-      </div>, dialogs.at(-1) ?? document.body)}
+      {/* The page's own region is always there: one that appears with its text inside is not announced. */}
+      {createPortal(region(dialog ? [] : items), document.body)}
+      {dialog && createPortal(region(items), dialog)}
     </ToastContext.Provider>
   );
 }
@@ -469,21 +517,26 @@ export function CopyButton({ text, label = "Copy", onCopied, guard, className }:
 export function CodeBlock({ code, onCopied, wrap }: { code: string; onCopied?: () => void; /** For text rather than commands. */ wrap?: boolean }) {
   return (
     <div className="pixel slot flex items-start gap-1">
-      <pre className={cx("min-w-0 flex-1 overflow-x-auto py-3 pl-4 text-ink", wrap ? "font-sans text-sm break-words whitespace-pre-wrap" : "font-mono text-[13px] leading-relaxed")}>{code}</pre>
+      <pre className={cx("min-w-0 flex-1 py-3 pl-4 break-words whitespace-pre-wrap text-ink", wrap ? "font-sans text-sm" : "font-mono text-[13px] leading-relaxed")}>
+        {/* A long command goes on indented, so it does not look like two. */}
+        {wrap ? code : code.split("\n").map((line, i) => <span key={i} className="block pl-4 -indent-4">{line}</span>)}
+      </pre>
       <CopyButton text={code} onCopied={onCopied} className="m-1.5 shrink-0" />
     </div>
   );
 }
 
-/** Turns bare URLs in plain text into links. */
+/** Turns bare URLs in plain text into links, and `commands` into code. */
 export function Linkify({ text }: { text: string }) {
   return (
     <>
-      {text.split(/(https?:\/\/[^\s]+)/g).map((part, i) =>
+      {text.split(/(https?:\/\/[^\s]+|`[^`]+`)/g).map((part, i) =>
         /^https?:\/\//.test(part) ? (
           <a key={i} href={part} target="_blank" rel="noreferrer" className="break-all text-copper-ink underline underline-offset-2">
             {part.replace(/^https?:\/\//, "").replace(/\/$/, "")}
           </a>
+        ) : /^`.+`$/.test(part) ? (
+          <code key={i} className="font-mono text-[0.95em] break-words text-ink">{part.slice(1, -1)}</code>
         ) : (
           part
         ),

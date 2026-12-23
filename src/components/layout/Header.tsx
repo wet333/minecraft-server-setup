@@ -25,7 +25,6 @@ export function Hotbar({ builder, compact }: { builder: Builder; compact?: boole
                 type="button"
                 onClick={() => builder.actions.goTo(step.id)}
                 aria-current={active ? "step" : undefined}
-                aria-label={`Step ${i + 1} of ${STEPS.length}: ${step.label}. ${status.text}`}
                 className={cx(
                   "pixel group flex items-center text-left transition",
                   compact ? "w-full flex-col gap-1 px-1 py-1" : "gap-2.5 py-1.5 pr-3 pl-1.5 hover:bg-hover",
@@ -54,10 +53,12 @@ export function Hotbar({ builder, compact }: { builder: Builder; compact?: boole
                   )}
                 </span>
                 <span className={cx("min-w-0 leading-tight", compact && "text-center")}>
+                  <span className="sr-only">Step {i + 1} of {STEPS.length}: </span>
                   <span className={cx("block font-semibold", compact ? "text-[13px]" : "text-sm", active ? "text-ink" : "text-muted")}>
                     {step.label}
                   </span>
-                  {!compact && <span className="block max-w-[110px] truncate font-mono text-xs text-faint">{status.text}</span>}
+                  {/* Wide enough for "Accept EULA", so the bar does not move when a status changes. */}
+                  <span className={compact ? "sr-only" : "block max-w-[110px] truncate font-mono text-xs text-faint xl:min-w-[11ch]"}>{status.text}</span>
                 </span>
               </button>
             </li>
@@ -83,8 +84,8 @@ export function Header({ builder, onShowGuide, onShare, onImport, onOptions, onR
   };
   return (
     // Below lg the first row scrolls away and the steps stay.
-    <header className="sticky -top-16 z-30 lg:top-0 border-b-2 border-line bg-chrome/90 backdrop-blur-md">
-      <div className="mx-auto flex h-16 max-w-[1320px] items-center gap-3 px-4 sm:px-6 lg:h-[76px]">
+    <header className="sticky -top-16 z-30 [@media(max-height:30rem)]:static lg:top-0 border-b-2 border-line bg-chrome/90 backdrop-blur-md">
+      <div className="mx-auto flex h-16 max-w-[1320px] items-center gap-3 px-4 sm:px-6 lg:h-[4.75rem]">
         <a href="#version" onClick={(e) => (e.preventDefault(), builder.actions.goTo("version"))} className="flex shrink-0 items-center gap-2.5">
           <Logo className="h-8 w-8" />
           <span className="leading-none">
@@ -93,7 +94,7 @@ export function Header({ builder, onShowGuide, onShare, onImport, onOptions, onR
           </span>
         </a>
 
-        <div className="mx-auto hidden lg:block">
+        <div className="mr-auto ml-4 hidden lg:block xl:mx-auto">
           <Hotbar builder={builder} />
         </div>
 
@@ -106,14 +107,14 @@ export function Header({ builder, onShowGuide, onShare, onImport, onOptions, onR
             <Link2 aria-hidden className="h-4 w-4" />
             <span className="lg:max-xl:sr-only">Share</span>
           </button>
-          <button type="button" popoverTarget="app-menu" className={buttonClass("ghost", "sm", "w-9 px-0")} aria-label="More options">
+          <button type="button" popoverTarget="app-menu" className={buttonClass("ghost", "icon")} aria-label="More options">
             <MoreVertical aria-hidden className="h-5 w-5" />
           </button>
           <div
             ref={menu}
             id="app-menu"
             popover="auto"
-            className="pixel fixed inset-auto top-[60px] right-3 m-0 w-64 card p-1.5 text-ink shadow-xl lg:top-[70px]"
+            className="pixel fixed inset-auto top-[3.75rem] right-3 m-0 w-64 card p-1.5 text-ink shadow-xl lg:top-[4.375rem]"
           >
             <div className="sm:hidden">
               <button type="button" onClick={run(onShowGuide)} className={buttonClass("ghost", "md", "w-full justify-start text-ink")}>

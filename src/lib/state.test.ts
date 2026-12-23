@@ -16,6 +16,14 @@ describe("parseSavedState", () => {
     expect(restored.loaderVersion).toBe("");
   });
 
+  it("keeps an empty port empty, which JSON saves as null", () => {
+    expect(parseSavedState(JSON.stringify({ server: { ...DEFAULT_SERVER, port: NaN } })).server.port).toBeNaN();
+  });
+
+  it("asks again about mods that could not be checked", () => {
+    expect(parseSavedState(JSON.stringify({ mods: [mod("a", { status: "error" })] })).mods[0]).toMatchObject({ status: "pending", resolvedFor: null });
+  });
+
   it("queues interrupted and outdated mod lookups again", () => {
     const loading = mod("a", { status: "loading" });
     const oldDeps = { ...mod("b"), requiredDeps: [{ id: "x", slug: "x", title: "x" }] };
