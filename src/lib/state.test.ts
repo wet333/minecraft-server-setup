@@ -37,6 +37,23 @@ describe("parseSavedState", () => {
   });
 });
 
+describe("what an older save lacks", () => {
+  const server = (project: string | null, mcVersion = "1.21.1") => ({ project, mcVersion, alsoAt: [], keys: [], mods: [] });
+  const load = (over: object) => parseSavedState(JSON.stringify({ mcVersion: "1.21.1", loaderVersion: "0.16.10", ...over }));
+
+  it("gets the names of its servers, which another one must not take", () => {
+    const pending = { ...server("two"), before: [server("three"), server(null)] };
+    expect(load({ deployed: server("one"), pending }).names).toEqual(["one", "two", "three"]);
+    expect(load({ deployed: server("one"), names: [] }).names).toEqual(["one"]);
+    expect(load({ names: ["old"] }).names).toEqual(["old"]);
+  });
+
+  it("keeps the loader only for versions whose mod builds come back too", () => {
+    expect(load({}).loaders).toEqual({ "1.21.1": "0.16.10" });
+    expect(load({ deployed: server("one", "1.20.1"), loaders: { "1.21.1": "0.16.10", "1.20.1": "0.15.0", "1.21.11": "0.15.0" } }).loaders).toEqual({ "1.21.1": "0.16.10", "1.20.1": "0.15.0" });
+  });
+});
+
 describe("toProjectName", () => {
   it.each([
     ["My Server", "my-server"],

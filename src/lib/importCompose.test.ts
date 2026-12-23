@@ -3,8 +3,8 @@ import { parse } from "yaml";
 import { buildCompose, buildEnvironment, extraPorts, hostPort } from "./compose";
 import { asNewServer, handOut, riskIssues } from "./existing";
 import { dep, mod, state } from "./fixtures";
-import { importCompose } from "./importCompose";
-import { DEFAULT_SERVER, DEFAULT_STATE, type BuilderState, type ServerConfig } from "./state";
+import { importCompose, otherModSources } from "./importCompose";
+import { DEFAULT_SERVER, DEFAULT_STATE, NEW_MEMORY, type BuilderState, type ServerConfig } from "./state";
 
 describe("importCompose", () => {
   it("reads the original hand-written compose of this repository", () => {
@@ -130,7 +130,7 @@ describe("importCompose", () => {
     expect(modRefs).toEqual([
       { ref: "lithium", pin: null }, { ref: "y", pin: null }, { ref: "bluemap", pin: null, channel: "beta" }, { ref: "pl3xmap", pin: "Oa9ZDzZq" }, { ref: "x", pin: "1.2.3" },
     ]);
-    expect(warnings).toContainEqual(expect.stringMatching(/datapack:terralith:2.5.5 and @\/extras\/more.txt stays in the file/));
+    expect(warnings).toContainEqual(expect.stringMatching(/datapack:terralith:2.5.5 and @\/extras\/more.txt stays in your file/));
   });
 
   it("changes the mods and leaves the other entries", () => {
@@ -150,7 +150,7 @@ describe("importCompose", () => {
   it.each([
     ["VERSION: ${MC:-1.21.1}", "1.21.1", /from outside \(\$\{MC:-1.21.1\}\)/],
     ["VERSION: ${MC}", undefined, /from outside/],
-    ["VERSION: LATEST", undefined, /does not fix a Minecraft version/],
+    ["VERSION: LATEST", undefined, /does not set a Minecraft version/],
   ])("tells when the version is not certain: %s", (line, version, doubt) => {
     const { patch, versionDoubt } = importCompose(file([line]));
     expect(patch.mcVersion).toBe(version);
@@ -260,7 +260,7 @@ describe("importCompose", () => {
     const { warnings } = importCompose(file(["MEMORY: 75%", "PVP: ${PVP}", "MODS: https://example.com/a.jar"], ["    env_file: .env.mc", "    ports: [25565:25565]"]));
     expect(warnings).toEqual([
       expect.stringMatching(/env_file/),
-      expect.stringMatching(/What comes from MODS stays/),
+      expect.stringMatching(/What comes from MODS stays in your file/),
       expect.stringMatching(/PVP \(\$\{PVP\}\) and MEMORY \(75%\)/),
     ]);
   });
@@ -273,9 +273,25 @@ describe("importCompose", () => {
   it("uses only the settings of a file for another image", () => {
     const text = ["services:", "  server:", "    image: other/minecraft", "    environment:", "      - TYPE=PAPER", "      - MEMORY=3072M"].join("\n");
     const { patch, deployed, warnings } = importCompose(text);
-    expect(patch).toMatchObject({ carried: null, server: { memory: 3 } });
+    expect(patch).toMatchObject({ carried: null, server: { memory: 3 }, auto: { memory: false, storage: true } });
     expect(deployed).toBeNull();
-    expect(warnings).toEqual([expect.stringMatching(/cannot be updated here/), expect.stringMatching(/server type is PAPER/)]);
+    expect(warnings).toEqual([expect.stringMatching(/cannot update that server/)]);
+    expect(warnings[0]).not.toMatch(/new name/);
+    // The new server must not take the place of the one in the file.
+    const named = importCompose(`name: \${STACK:-family}\n${text}`);
+    expect(named).toMatchObject({ project: "${STACK:-family}", patch: { serverName: "family" }, warnings: [expect.stringMatching(/It has a new name, because Docker/)] });
+    // What that image calls memory is not known here, so it is not said to be missing.
+    expect(importCompose("services:\n  web:\n    image: nginx\n")).toMatchObject({ patch: { server: { memory: NEW_MEMORY }, auto: { memory: true } }, warnings: [expect.any(String)] });
+  });
+
+  it("keeps the notes that stay true, to read them again", () => {
+    const { patch, warnings } = importCompose(file(["MODS: https://example.com/a.jar"], ["    env_file: .env.mc"]));
+    expect(patch.carried!.notes).toEqual([expect.stringMatching(/env_file/), expect.stringMatching(/MODS/)]);
+    expect(warnings.slice(0, 2)).toEqual(patch.carried!.notes);
+    expect(otherModSources(patch.carried!.source)).toEqual(["MODS"]);
+    expect(otherModSources(undefined)).toEqual([]);
+    // One entry of a list by its own name: the rest of the list is here.
+    expect(otherModSources("services:\n  mc:\n    image: itzg/minecraft-server\n    environment:\n      MODRINTH_PROJECTS: lithium, datapack:terralith\n")).toEqual(["datapack:terralith"]);
   });
 
   it("takes the last mods away with an empty list", () => {
@@ -317,14 +333,14 @@ describe("importCompose", () => {
     const other = load(file([], ["    volumes: [./data:/data]"], ["  save:", "    image: itzg/mc-backup", "    volumes: [/srv/mc/data:/data:ro]"]));
     const messages = (s: BuilderState) => riskIssues(s).map((i) => i.message).filter((m) => m.includes("cannot tell"));
     expect(messages(other)).toEqual([]);
-    expect(messages(change(other, { storage: "volume" }))).toEqual([expect.stringMatching(/whether save in your file saves this world. Once the world is in mc-data/)]);
+    expect(messages(change(other, { storage: "volume" }))).toEqual([expect.stringMatching(/whether save in your file saves this world. Once the world is in a Docker volume/)]);
     expect(messages(change(other, { storage: "volume", backups: false }))).toEqual([]);
   });
 
   it("names the server in a warning also when the file has no name", () => {
     const s = { ...load(file(["VERSION: 1.21.1"], ["    volumes: [world:/data]"], ["volumes:", "  world: {}"])), mcVersion: "26.1" };
     const renamed = { ...handOut(s, s), serverName: "family" };
-    expect(riskIssues(renamed).map((i) => i.message).join()).toMatch(/belongs to the name “my-server”/);
+    expect(riskIssues(renamed).map((i) => i.message).join()).toMatch(/Change the name back to “my-server”/);
   });
 
   it("lets backups find the server on another port and network", () => {
@@ -387,7 +403,7 @@ describe("importCompose", () => {
     ["itzg/minecraft-server", "26.1", null],
   ])("says when it cannot give %s the Java for %s", (image, mcVersion, tag) => {
     const text = file(["VERSION: 1.21.1"]).replace("itzg/minecraft-server", () => image);
-    const messages = riskIssues({ ...load(text), mcVersion }).map((i) => i.message).filter((m) => m.includes("another Java"));
+    const messages = riskIssues({ ...load(text), mcVersion }).map((i) => i.message).filter((m) => m.includes("another version of Java"));
     expect(messages).toEqual(tag ? [expect.stringContaining(`${image}, and`)] : []);
     if (tag) expect(messages[0]).toContain(`itzg/minecraft-server:${tag}`);
   });
@@ -409,8 +425,10 @@ describe("importCompose", () => {
   });
 
   it("fails clearly on files without services", () => {
-    expect(() => importCompose("version: '3'")).toThrow(/No services/);
-    expect(() => importCompose("services: [")).toThrow();
-    expect(() => importCompose("just text")).toThrow(/No services/);
+    expect(() => importCompose("version: '3'")).toThrow(/No server was found/);
+    expect(() => importCompose("services: [")).toThrow(/mistake near line 1/);
+    expect(() => importCompose("services:\n\tmc:\n")).toThrow(/Line 2 starts with a tab/);
+    expect(() => importCompose("just text")).toThrow(/No server was found/);
+    expect(() => importCompose("docker run -d -p 25565:25565 itzg/minecraft-server")).toThrow(/docker run command/);
   });
 });

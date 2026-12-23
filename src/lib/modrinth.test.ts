@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearApiCache, normalizeSides, resolveDependencies, resolveVersion, searchMods, splitByBuild } from "./modrinth";
+import { clearApiCache, fetchFabricGameVersions, normalizeSides, resolveDependencies, resolveVersion, searchMods, splitByBuild } from "./modrinth";
 
 type Route = (url: URL) => unknown;
 
@@ -41,7 +41,13 @@ describe("resolveVersion", () => {
 
   it("says in words that an answer broke off", async () => {
     mockFetch(() => new Response(new ReadableStream({ start: (c) => c.error(new TypeError("network error")) })));
-    await expect(resolveVersion("a", "1.21.1")).rejects.toThrow(/^No answer\./);
+    await expect(resolveVersion("a", "1.21.1")).rejects.toThrow(/^Modrinth did not answer\./);
+  });
+
+  it("names the site that has a problem", async () => {
+    mockFetch(() => new Response("", { status: 403 }));
+    await expect(resolveVersion("a", "1.21.1")).rejects.toThrow("Modrinth refused the request (403).");
+    await expect(fetchFabricGameVersions()).rejects.toThrow("Fabric's version list refused the request (403).");
   });
 
   it("retries after a rate limit response", async () => {

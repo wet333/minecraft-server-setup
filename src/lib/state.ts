@@ -61,7 +61,7 @@ export interface ServerConfig {
   ops: string;
   /** IANA zone for log timestamps, e.g. "America/Montevideo". */
   timezone: string;
-  /** "folder" keeps files next to the compose file; "volume" suits Windows, NAS and Portainer. */
+  /** "folder" keeps files next to docker-compose.yml; "volume" suits Windows, NAS and Portainer. */
   storage: Storage;
   backups: boolean;
   /** mc-backup interval in sleep format, e.g. "24h". */
@@ -81,7 +81,7 @@ interface KnownServer {
   alsoAt: string[];
   /** Docker finds the volume by the project's name, so renaming the project loses it. */
   volumeByProject: boolean;
-  /** "" when the file did not fix one. */
+  /** "" when the file did not set one. */
   mcVersion: string;
 }
 
@@ -94,6 +94,8 @@ export interface Carried extends KnownServer {
   server: ServerConfig;
   /** The memory limit as written, when it is not a number of gigabytes. */
   memory: string | null;
+  /** What the import said about the file and stays true, to read again later. Missing in older saves. */
+  notes?: string[];
 }
 
 /** The server that runs, or the file for it. A new file is compared with it to spot changes that hurt its world. */
@@ -102,8 +104,10 @@ export interface Deployed extends KnownServer {
   /** Variables its files have set. The image keeps the last value of a variable that disappears, so these are always written. */
   keys: string[];
   /** Picked mods it runs, with their exact builds, so that looking at another version and coming back changes nothing. */
-  mods: { id: string; title: string; build: ModBuild }[];
-  /** Players its file let in or made operators. The server keeps them until a command takes them off. */
+  mods: { id: string; title: string; build: ModBuild; /** Where someone, or the import, put it. */ sideOverride?: SideOverride }[];
+  /** The server's name on this page, which Docker writes in its own way. Missing in older saves. */
+  serverName?: string;
+  /** Players its file let in or made admins. The server keeps them until a command takes them off. */
   whitelist?: string[];
   ops?: string[];
   /** Exact builds in the players' folder for this file. */
@@ -112,6 +116,8 @@ export interface Deployed extends KnownServer {
   backups?: string | null;
   /** Fingerprint of the file. */
   print?: string;
+  /** Every file that left the page so far was the same for the server. Missing in older saves. */
+  sameFile?: boolean;
   /** For a file that waits: earlier ones that nobody confirmed either, and that the server could be running. */
   before?: Deployed[];
 }
@@ -145,6 +151,11 @@ export interface BuilderState {
   auto: { memory: boolean; storage: boolean };
   /** Fabric loader pinned on the server and named in the players' install steps; "" until fetched. */
   loaderVersion: string;
+  /**
+   * The loader in use for each Minecraft version that was looked at: new mods refuse an old one, and going back changes nothing.
+   * After a reload only those whose mod builds come back too; for another version both are looked up again.
+   */
+  loaders: Record<string, string>;
   /** The user's own acceptance of the Minecraft EULA; never carried in share links. */
   eulaAccepted: boolean;
   /** Shared by the server and the backup service; never carried in share links. */
@@ -161,6 +172,10 @@ export interface BuilderState {
   guideDone: string[];
   /** Fingerprint of the file that the server was started with, by the ticks; "" when it runs but not known with which file, null when nobody said that it runs. */
   startedPrint: string | null;
+  /** The last file is not the first one, so an earlier one may run. It counts only until someone says that a server runs (`hasRun`). */
+  doubt: boolean;
+  /** Docker names of the servers whose files left the app. Another server with one of them would take that one's place. */
+  names: string[];
 }
 
 // Vanilla server.properties defaults; the compose only emits values that differ.
@@ -219,6 +234,7 @@ export const DEFAULT_STATE: BuilderState = {
   hostGuessed: false,
   auto: { memory: false, storage: false },
   loaderVersion: "",
+  loaders: {},
   eulaAccepted: false,
   rconPassword: "",
   carried: null,
@@ -228,6 +244,8 @@ export const DEFAULT_STATE: BuilderState = {
   friendsHave: null,
   guideDone: [],
   startedPrint: null,
+  doubt: false,
+  names: [],
 };
 
 /** Docker on Windows is slow with folders and can damage a world in one; stacks on a NAS break on relative paths. */
@@ -239,6 +257,9 @@ export function withHost(s: BuilderState, host: Host | null, guessed = false): B
   return { ...s, host, hostGuessed: guessed && host !== null, server: follows ? { ...s.server, storage: storageFor(host) } : s.server };
 }
 
+/** Memory for a new server until its mods are known. */
+export const NEW_MEMORY = 3;
+
 /** How many people a new server is for; the size of a group of friends. */
 export const NEW_MAX_PLAYERS = 10;
 
@@ -248,7 +269,7 @@ export const NEW_MAX_PLAYERS = 10;
  */
 export const newSetup = (): BuilderState =>
   withHost(
-    { ...DEFAULT_STATE, server: { ...DEFAULT_SERVER, maxPlayers: NEW_MAX_PLAYERS, memory: 3 }, auto: { memory: true, storage: true } },
+    { ...DEFAULT_STATE, server: { ...DEFAULT_SERVER, maxPlayers: NEW_MAX_PLAYERS, memory: NEW_MEMORY }, auto: { memory: true, storage: true } },
     detectOs(), true,
   );
 
@@ -303,6 +324,15 @@ export function parseSavedState(raw: string | null): BuilderState {
       server,
       auto: { ...DEFAULT_STATE.auto, ...saved.auto },
       guideDone: Array.isArray(saved.guideDone) ? saved.guideDone : [],
+      // Older saves only have the names in the servers on record.
+      names: [...new Set([
+        ...(Array.isArray(saved.names) ? saved.names : []),
+        ...[saved.deployed, saved.pending, ...(saved.pending?.before ?? [])].flatMap((d) => (d?.project ? [d.project] : [])),
+      ])],
+      loaders: Object.fromEntries(
+        Object.entries(saved.loaders ?? (saved.mcVersion && saved.loaderVersion ? { [saved.mcVersion]: saved.loaderVersion } : {}))
+          .filter(([version]) => version === saved.mcVersion || version === saved.deployed?.mcVersion),
+      ),
       friendsHave: Array.isArray(saved.friendsHave?.mods) ? saved.friendsHave : null,
       // Without the file it came from, an import cannot be written back.
       ...((saved.carried && typeof saved.carried.source !== "string") || !isServer(saved.deployed) || !isServer(saved.pending)

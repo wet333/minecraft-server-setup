@@ -9,7 +9,8 @@ import { decodeShare, encodeShare, openShared } from "./share";
 import { DEFAULT_SERVER, newSetup, withHost, type BuilderState } from "./state";
 
 const fresh = (over: Partial<BuilderState> = {}): BuilderState => ({ ...newSetup(), mcVersion: "1.21.1", ...over });
-const device = (userAgent: string, platform?: string, maxTouchPoints = 0) => detectOs({ userAgent, maxTouchPoints, userAgentData: platform ? { platform } : undefined });
+const device = (userAgent: string, platform?: string, maxTouchPoints = 0, coarse = false) =>
+  detectOs({ userAgent, maxTouchPoints, userAgentData: platform ? { platform } : undefined }, coarse);
 
 describe("detectOs", () => {
   it("does not take a phone or tablet for the server", () => {
@@ -19,6 +20,9 @@ describe("detectOs", () => {
     expect(device("Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile", "Android")).toBeNull();
     expect(device("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)")).toBeNull();
     expect(device("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", undefined, 5)).toBeNull();
+    // A large Android tablet asks for the pages of a computer.
+    expect(device("Mozilla/5.0 (X11; Linux x86_64)", undefined, 5, true)).toBeNull();
+    expect(device("Mozilla/5.0 (X11; Linux x86_64)", "Linux", 10, false)).toBe("linux");
   });
 });
 
@@ -63,10 +67,10 @@ describe("share links and the host", () => {
 describe("closed rows", () => {
   it("says what is set and how much of it was changed", () => {
     const s = withHost(fresh(), "windows");
-    expect(rulesSummary(s)).toBe("Survival · Normal · PvP on · random world · 10 players");
+    expect(rulesSummary(s)).toBe("Survival · Normal difficulty · PvP on · random world · up to 10 players");
     expect([changedSettings(s, RULES), changedSettings(s, ADVANCED)]).toEqual([[], []]);
     const mine = { ...s, server: { ...s.server, pvp: false, seed: "42", levelType: "minecraft:amplified" as const, storage: "folder" as const } };
-    expect(rulesSummary(mine)).toBe("Survival · Normal · PvP off · amplified world from your seed · 10 players");
+    expect(rulesSummary(mine)).toBe("Survival · Normal difficulty · PvP off · amplified world from your seed · up to 10 players");
     expect(changedSettings(mine, RULES)).toEqual(["pvp", "seed", "levelType"]);
     expect(changedSettings(mine, ADVANCED)).toEqual(["storage"]);
   });
@@ -76,14 +80,14 @@ describe("closed rows", () => {
 });
 
 describe("players", () => {
-  const about = (server: Partial<BuilderState["server"]>) => issuesFor(fresh({ server: { ...newSetup().server, ...server } })).map((i) => i.message).join();
+  const about = (server: Partial<BuilderState["server"]>) => issuesFor(fresh({ host: "linux", server: { ...newSetup().server, ...server } })).map((i) => i.message).join();
   it("warns when a list lets in nobody, or only you", () => {
     expect(about({ whitelistEnabled: true })).toMatch(/nobody gets in/);
     expect(about({ whitelistEnabled: true, ops: "Steve" })).toMatch(/^Only admins can join/);
     expect(about({ whitelistEnabled: true, whitelist: "Alex" })).toBe("");
   });
   it("warns about an icon that is not an address, but not about one from an imported file", () => {
-    expect(about({ iconUrl: "example.com/icon.png" })).toMatch(/not a full web address/);
+    expect(about({ iconUrl: "example.com/icon.png" })).toMatch(/^The server icon needs a full link/);
     expect(about({ iconUrl: "https://example.com/icon.png" })).toBe("");
     expect(about({ iconUrl: "${ICON}" })).toBe("");
     expect(iconError("/data/icon.png", "/data/icon.png")).toBeNull();

@@ -19,9 +19,9 @@ export function modStatusText(m: SelectedMod, mcVersion: string): string {
     case "loading":
       return "checking version…";
     case "incompatible":
-      return `no build for ${mcVersion}, left out`;
+      return `does not support ${mcVersion}, left out`;
     case "error":
-      return "could not check, open to retry";
+      return "could not be checked";
     case "ok":
       return `${m.versionNumber}${m.versionType !== "release" ? ` (${m.versionType})` : ""} · ${PLACEMENT_TEXT[kindOf({ ...m, id: m.projectId })].short.toLowerCase()}`;
   }
@@ -38,6 +38,9 @@ export function slotBadge(mod: SelectedMod) {
   return null;
 }
 
+/** Until Modrinth has answered, nothing here can say that players need no mods. */
+export const isChecking = (mods: SelectedMod[]) => mods.some((m) => m.status === "pending" || m.status === "loading");
+
 /** A mod in the phone list, to go back to it after its details. */
 export const sheetRowId = (projectId: string) => `sheet-${projectId}`;
 
@@ -50,11 +53,14 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
   /** Closes the sheet, when there is one. */
   onLeave: () => void;
 }) {
-  const { state, actions, friends, vanillaOk, serverProjects } = builder;
+  const { state, actions, friends, vanillaOk, serverProjects, unseen } = builder;
   const [inspected, setInspected] = useState<SelectedMod | null>(null);
   const autoDeps = serverProjects.filter((p) => !state.mods.some((m) => m.projectId === p.projectId));
   const cells = Math.max(MIN_SLOTS, Math.ceil((state.mods.length + 1) / 6) * 6);
   const empty = cells - state.mods.length - 1;
+  const unchecked = state.mods.filter((m) => m.status === "error").length;
+  const leftOut = state.mods.filter((m) => m.status === "incompatible").length;
+  const one = friends.all.length === 1;
 
   return (
     <div className="flex flex-col gap-4 p-4">
@@ -75,7 +81,7 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
               >
                 <Slot size="md" badge={slotBadge(m)} aria-hidden><ModIcon url={m.iconUrl} className={m.status === "incompatible" ? "opacity-50 grayscale" : undefined} /></Slot>
                 <span className="min-w-0 flex-1 leading-snug">
-                  <span className="block truncate font-semibold">{m.title}</span>
+                  <span className="line-clamp-2 font-semibold break-words">{m.title}</span>
                   <span className={cx("block text-[13px]", m.status === "error" ? "text-redstone" : m.status === "incompatible" ? "text-gold" : "text-muted")}>{modStatusText(m, state.mcVersion)}</span>
                   <span className="sr-only">Open details</span>
                 </span>
@@ -132,22 +138,24 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
         </p>
       </div>}
 
-      <div className={cx("pixel flex items-start gap-2 px-3 py-2 text-sm", vanillaOk ? "bg-emerald-soft text-emerald" : "bg-teal-soft text-teal")}>
-        {vanillaOk ? <UserCheck aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> : <Users aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />}
-        <span>
-          {vanillaOk
-            ? `Players can join with plain Minecraft.${friends.extra.length ? ` To use ${listNames(friends.extraNames)}, they need the folder in your kit.` : ""}`
-            : `Players need ${plural(friends.needed.length, "mod")}${friends.extra.length ? `, and ${friends.extra.length} more ${friends.extra.length === 1 ? "is" : "are"} recommended` : ""}. Your kit includes a folder with them, ready to paste into Minecraft.`}
-        </span>
-      </div>
-      {state.mods.some((m) => m.status === "error") && (
+      {!(vanillaOk && (unchecked > 0 || isChecking(state.mods))) && (
+        <div className={cx("pixel flex items-start gap-2 px-3 py-2 text-sm", !vanillaOk ? "bg-teal-soft text-teal" : unseen.length ? "bg-slot text-muted" : "bg-emerald-soft text-emerald")}>
+          {vanillaOk && !unseen.length ? <UserCheck aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> : <Users aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />}
+          <span>
+            {!vanillaOk
+              ? `Players need ${plural(friends.needed.length, "mod")}${friends.extra.length ? `, and ${friends.extra.length} more ${friends.extra.length === 1 ? "is" : "are"} recommended` : ""}. ${one ? "It is" : "They are"} in the players folder of your kit, ready to copy into Minecraft.${unseen.length ? ` Maybe they also need some from ${listNames(unseen)} in your file.` : ""}`
+              : `${unseen.length ? `Players need no mods from this list, but maybe some from ${listNames(unseen)} in your file.` : "Players can join with plain Minecraft."}${friends.extra.length ? ` To use ${listNames(friends.extraNames)}, they need the players folder in your kit.` : ""}`}
+          </span>
+        </div>
+      )}
+      {unchecked > 0 && (
         <p className="-mt-2 flex items-start gap-2 text-sm text-redstone">
-          <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> Some mods could not be checked. Open them to try again.
+          <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> {plural(unchecked, "mod")} could not be checked. Open {unchecked === 1 ? "it" : "them"} to try again.
         </p>
       )}
-      {state.mods.some((m) => m.status === "incompatible") && (
+      {leftOut > 0 && (
         <p className="-mt-2 flex items-start gap-2 text-sm text-gold">
-          <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> Some mods are left out. Open them to see why.
+          <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> {plural(leftOut, "mod is", "mods are")} left out. Open {leftOut === 1 ? "it" : "them"} to see why.
         </p>
       )}
 
@@ -172,15 +180,8 @@ function InventoryTab({ builder, onOpenMod, onCheckUpdates, onLeave, list }: {
 
       {state.mods.length > 0 && (
         <p className="text-sm text-faint">
-          Versions stay pinned until you{" "}
-          <button
-            type="button"
-            className={buttonClass("link", "sm", "text-sm")}
-            onClick={onCheckUpdates}
-          >
-            check for updates
-          </button>
-          .
+          Mod versions never change by themselves.{" "}
+          <button type="button" className={buttonClass("link", "sm", "text-sm")} onClick={onCheckUpdates}>Check for updates</button>
         </p>
       )}
     </div>
@@ -192,7 +193,7 @@ function ComposeTab({ builder, onDownloadCompose, onCopied, canExport, fill }: {
   return (
     <div className={cx("flex flex-col", fill && "h-full")}>
       <div className="flex items-center gap-1 border-b-2 border-line py-1.5 pr-1.5 pl-3">
-        <span className="mr-auto min-w-0 truncate text-xs text-faint">Updates as you edit</span>
+        <span className="mr-auto min-w-0 truncate text-xs text-faint max-[359px]:invisible">Updates as you edit</span>
         <CopyButton text={builder.yaml} guard={canExport} onCopied={onCopied} />
         <Button variant="ghost" size="sm" onClick={onDownloadCompose}>
           <Download aria-hidden className="h-4 w-4" /> Download
@@ -209,7 +210,7 @@ const TABS: { id: PanelTab; label: string; icon: typeof Boxes }[] = [
 ];
 
 /**
- * The inventory and the compose file, one tab at a time. As a desktop side panel it fills its
+ * The inventory and docker-compose.yml, one tab at a time. As a desktop side panel it fills its
  * column and only the active tab scrolls; inside the phone sheet the sheet itself scrolls.
  */
 export function ServerPanel({ builder, tab, onTab, onClose, onLeave, onOpenMod, onCheckUpdates, onCopied, onDownloadCompose, canExport, fill }: {
@@ -221,9 +222,9 @@ export function ServerPanel({ builder, tab, onTab, onClose, onLeave, onOpenMod, 
   onOpenMod: (id: string) => void;
   onCheckUpdates: () => void;
   onDownloadCompose: () => void;
-  /** The compose file left the app through the clipboard. */
+  /** docker-compose.yml left the app through the clipboard. */
   onCopied: () => void;
-  /** Whether the compose file may be copied; otherwise takes the user to what is missing. */
+  /** Whether docker-compose.yml may be copied; otherwise takes the user to what is missing. */
   canExport: () => boolean;
   /** Fill a fixed-height container (desktop) instead of growing with content (phone sheet). */
   fill: boolean;
@@ -264,7 +265,7 @@ export function ServerPanel({ builder, tab, onTab, onClose, onLeave, onOpenMod, 
                   selected ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
                 )}
               >
-                <Icon aria-hidden className={cx("h-4 w-4 shrink-0", selected && "text-copper-ink")} />
+                <Icon aria-hidden className={cx("h-4 w-4 shrink-0 max-[359px]:hidden", selected && "text-copper-ink")} />
                 <span className="truncate">{t.label}</span>
               </button>
             );

@@ -18,19 +18,19 @@ export const STEPS: StepMeta[] = [
     id: "mods",
     label: "Mods",
     title: "Fill your inventory",
-    lead: "Pick the mods you want. The libraries they need are added for you.",
+    lead: "Pick the mods you want. The server uses Fabric, so you see only mods made for Fabric. Helper mods that they need (libraries) are added for you.",
   },
   {
     id: "server",
     label: "Server",
     title: "Tune the server",
-    lead: "Six things to look at. The rest already has sensible values.",
+    lead: "Six things to look at. Everything else already has a value.",
   },
   {
     id: "export",
     label: "Export",
     title: "Craft your server kit",
-    lead: "Everything the server and your friends need, in one zip. Check the summary first.",
+    lead: "One zip with everything for the server and your friends. Look at “Check your setup” before you download it.",
   },
 ];
 
@@ -39,6 +39,18 @@ export const STEPS: StepMeta[] = [
  * purpose: it can clash with world generation mods.
  */
 export const PERFORMANCE_PACK = ["lithium", "ferrite-core", "krypton"];
+
+/**
+ * Mods to start with, for people who do not know any by name. Only ones that friends can join
+ * without. What has no build for the chosen version is not shown.
+ */
+export const STARTERS: { label: string; what: string; mods: string[]; /** Changes only terrain that nobody has seen yet. */ world?: boolean }[] = [
+  { label: "Voice chat", what: "Hear the players who are near you", mods: ["simple-voice-chat"] },
+  { label: "Map", what: "See where you are and where you have been", mods: ["journeymap"] },
+  { label: "Recipes", what: "Look up how to craft anything", mods: ["jei"] },
+  { label: "New places", what: "More landscapes, dungeons and villages to explore", mods: ["terralith", "structory", "dungeons-and-taverns", "towns-and-towers", "nullscape"], world: true },
+  { label: "Small comforts", what: "Fell whole trees, harvest with a click, find your items in a grave where you died", mods: ["fallingtree", "rightclickharvest", "universal-graves"] },
+];
 
 /** Modrinth's mod categories, most useful for servers first. Values are Modrinth's tag names. */
 export const MOD_CATEGORIES = [

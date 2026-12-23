@@ -135,6 +135,8 @@
     font-family: var(--font-sans);
     font-size: 16px;
     line-height: 1.55;
+    /* Paths and names of files have no spaces to break at. */
+    overflow-wrap: break-word;
     -webkit-font-smoothing: antialiased;
   }
 

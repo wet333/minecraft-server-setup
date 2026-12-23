@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, Loader2, MemoryStick, MonitorCheck, RefreshCw, Search, Sparkles, Terminal } from "lucide-react";
+import { AlertTriangle, ChevronDown, Gamepad2, Link2, Loader2, MemoryStick, MonitorCheck, RefreshCw, RotateCcw, Search, Sparkles, Terminal } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
 import { STEPS } from "../../lib/content";
+import { detectOs } from "../../lib/download";
+import { blocksGone, hasRun, nameOf } from "../../lib/existing";
 import { neededMemory } from "../../lib/guide";
 import type { GameVersion } from "../../lib/modrinth";
-import type { SelectedMod } from "../../lib/state";
-import { plural } from "../../lib/text";
-import { Button, Dialog, TextInput, Toggle, buttonClass, cx, useToast } from "../ui/core";
+import type { SelectedMod, TabId } from "../../lib/state";
+import { listNames, plural } from "../../lib/text";
+import { Button, Dialog, TextInput, Toggle, buttonClass, cx, focusField, useToast } from "../ui/core";
 
 // The first step shown after page load keeps the browser's natural focus; later steps take it.
 let firstStepShown = false;
@@ -27,6 +29,22 @@ export function StepHeader({ id, brief }: { id: string; brief?: boolean }) {
       <p className={cx("mt-2 max-w-2xl text-muted", brief && "max-sm:hidden")}>{step.lead}</p>
     </div>
   );
+}
+
+const TOGGLE_ID = "choose-version";
+const LIST_ID = "version-list";
+/** Says why next to what it does, so on a narrow screen it takes two lines. */
+const LONG_BUTTON = "h-auto min-h-11 max-w-full flex-wrap py-1.5";
+
+/** Shows the list of versions, from another step. */
+export function goToVersions(goTo: (tab: TabId) => void) {
+  goTo("version");
+  // After the step has rendered.
+  setTimeout(() => {
+    const toggle = document.getElementById(TOGGLE_ID);
+    if (toggle?.getAttribute("aria-expanded") === "false") toggle.click();
+    focusField(TOGGLE_ID);
+  }, 50);
 }
 
 /** "1.21.4" -> "1.21.x", "26.3" -> "26.x"; snapshots in their own group. */
@@ -60,6 +78,9 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
   }, [versions, compatibility]);
 
   const suggested = showCounts ? best : latest;
+  // A world cannot go back once a newer version has opened it, so the way back to the server's own is never far.
+  const server = state.deployed;
+  const own = server?.mcVersion && server.mcVersion !== state.mcVersion ? server.mcVersion : null;
 
   // The version is already chosen on arrival, so the full list stays closed until someone asks for
   // it, or until picked mods do not fit and the counts on each version are what helps.
@@ -68,23 +89,37 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
   const [picked, setPicked] = useState<boolean | null>(null);
   const open = picked ?? (misfits > 0 || !!versionsError);
   const toggleRef = useRef<HTMLButtonElement>(null);
+  const toggleList = () => {
+    setPicked(!open);
+    // Where it opens below the screen, the button would seem to do nothing.
+    if (!open) setTimeout(() => {
+      const list = document.getElementById(LIST_ID);
+      if (list && list.getBoundingClientRect().top > innerHeight - 200) list.scrollIntoView({ block: "start" });
+    }, 50);
+  };
 
-  const noneFits = compatibility.ready && !best ? (total === 1 ? " No stable version does." : " No single version fits them all.") : "";
+  /** "3 of your 5 mods do not support" */
+  const without = (n: number) =>
+    total === 1 ? "The mod you picked does not support" : n === total ? `None of your ${total} mods supports` : `${n} of your ${total} mods ${n === 1 ? "does" : "do"} not support`;
+  const noneFits = compatibility.ready && !best ? (total === 1 ? " No full release of Minecraft works with it." : " No single version works with all of them.") : "";
   const note = showCounts
     ? misfits
-      ? (total === 1 ? "The mod you picked has no build for it." : `${misfits} of your ${total} mods ${misfits === 1 ? "has" : "have"} no build for it.`) + noneFits
+      ? `${without(misfits)} it.${noneFits}`
       : compatibility.failed
         ? "Could not check every mod you picked."
         : !compatibility.ready
-          ? "Checking which of your mods fit…"
-          : `Works with ${total === 1 ? "the mod" : `all ${total} mods`} you picked.`
-    : state.mcVersion === latest
-      ? "The newest stable release. You can change it later; your mods follow."
-      : "You can change it later; your mods follow.";
+          ? "Checking which of your mods support it…"
+          : `Works with ${total === 1 ? "the mod" : total === 2 ? "both mods" : `all ${total} mods`} you picked.`
+    : `${state.mcVersion === latest ? "The newest release. Some mods are not ready for it yet. " : ""}You can still change it after you pick mods.`;
   const risks = builder.issues.filter((i) => i.tab === "version" && i.level === "warning");
+  const memory = neededMemory(state.server.memory);
+  const [onPhone] = useState(() => detectOs() === null);
   const needs = [
+    ...(onPhone ? [{ icon: Link2, text: "You can set it up on this device. The last step gives you a link to open it on the computer that will run the server." }] : []),
+    { icon: Gamepad2, text: "Minecraft Java Edition for every player. Bedrock (consoles, phones, tablets) cannot join." },
     { icon: MonitorCheck, text: "A computer that stays on while people play" },
-    { icon: MemoryStick, text: `About ${neededMemory(state.server.memory)} GB of free memory on it` },
+    // On Windows, Docker gets half of the memory.
+    { icon: MemoryStick, text: state.host === "windows" ? `At least ${2 * memory} GB of memory (RAM) in that PC, more if you also play on it` : `About ${memory} GB of free memory on it` },
     { icon: Terminal, text: "Docker, a free app that runs the server. The kit explains how to install it." },
   ];
 
@@ -107,13 +142,14 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
   };
 
   const them = pending?.affected.length === 1 ? "it" : "them";
+  const onServer = pending && server ? pending.affected.filter((m) => server.mods.some((x) => x.id === m.projectId)).map((m) => m.title) : [];
 
   return (
     <div>
       <StepHeader id="version" />
 
       <div className={cx("grid gap-4", !showCounts && "@2xl:grid-cols-2")}>
-        <section aria-labelledby="your-version" className={cx("pixel flex flex-col gap-4 card p-4 sm:p-6", showCounts && "sm:flex-row sm:items-center sm:justify-between")}>
+        <section aria-labelledby="your-version" className={cx("pixel flex flex-col gap-4 card p-4 sm:p-6", showCounts && "@4xl:flex-row @4xl:items-center @4xl:justify-between")}>
           <div className="min-w-0">
             <h2 id="your-version" className="text-sm font-semibold text-muted">Minecraft version</h2>
             {state.mcVersion ? (
@@ -139,20 +175,25 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
               </p>
             ))}
           </div>
-          <div className="flex flex-wrap gap-2 sm:shrink-0">
-            {suggested && suggested !== state.mcVersion && (
-              <Button onClick={() => (choose(suggested), toggleRef.current?.focus())}>
+          <div className="flex flex-wrap gap-2 @4xl:shrink-0">
+            {own ? (
+              <Button className={LONG_BUTTON} onClick={() => (choose(own), toggleRef.current?.focus())}>
+                <RotateCcw aria-hidden className="h-4 w-4 text-copper-ink" /> Go back to {own}
+                <span className="font-normal text-muted">· {server!.imported || hasRun(state) ? "your server's version" : "as in your earlier kit"}</span>
+              </Button>
+            ) : suggested && suggested !== state.mcVersion && (
+              <Button className={LONG_BUTTON} onClick={() => (choose(suggested), toggleRef.current?.focus())}>
                 <Sparkles aria-hidden className="h-4 w-4 text-copper-ink" /> Use {suggested}
-                <span className="font-normal text-muted">{!showCounts ? "· newest" : total === 1 ? "· fits your mod" : "· fits all your mods"}</span>
+                <span className="font-normal text-muted">{!showCounts ? "· newest" : total === 1 ? "· works with your mod" : "· works with all your mods"}</span>
               </Button>
             )}
             <button
               ref={toggleRef}
-              id="choose-version"
+              id={TOGGLE_ID}
               type="button"
               aria-expanded={open}
-              aria-controls="version-list"
-              onClick={() => setPicked(!open)}
+              aria-controls={LIST_ID}
+              onClick={toggleList}
               className={buttonClass()}
             >
               {open ? "Hide other versions" : "Choose another version"}
@@ -177,7 +218,7 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
         <button type="button" onClick={onImport} className={buttonClass("link", "sm", "text-sm")}>Import its docker-compose.yml</button>
       </p>
 
-      <section id="version-list" hidden={!open} aria-labelledby="all-versions" className="pixel mt-6 card p-4 sm:p-6">
+      <section id={LIST_ID} hidden={!open} aria-labelledby="all-versions" className="pixel mt-6 card p-4 sm:p-6">
         <div className="flex flex-col gap-3">
           <h2 id="all-versions" className="text-lg font-semibold">All versions</h2>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-6">
@@ -200,7 +241,7 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
         <div className="mt-4 flex flex-col gap-5">
           {versionsError && (
             <div role="alert" className="pixel flex flex-wrap items-center gap-3 bg-redstone-soft p-3 text-sm text-redstone">
-              <AlertTriangle aria-hidden className="h-4 w-4" /> <span className="min-w-0 flex-1 basis-56">Could not load the versions from Fabric. {versionsError}</span>
+              <AlertTriangle aria-hidden className="h-4 w-4" /> <span className="min-w-0 flex-1 basis-56">The versions did not load. {versionsError}</span>
               <Button size="sm" onClick={() => (setPicked(true), actions.retryVersions(), toggleRef.current?.focus({ preventScroll: true }))}><RefreshCw aria-hidden className="h-4 w-4" /> Try again</Button>
             </div>
           )}
@@ -251,12 +292,12 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
         open={!!pending}
         onClose={() => setPending(null)}
         title={`Switch to ${pending?.version}?`}
-        description={`${pending?.affected.length} of your ${plural(total, "mod")} ${pending?.affected.length === 1 ? "has" : "have"} no build for this version.`}
+        description={`${without(pending?.affected.length ?? 0)} this version.`}
         footer={
           <>
             <Button variant="ghost" onClick={() => setPending(null)}>Cancel</Button>
-            <Button variant="danger" onClick={() => switchWithout(pending!.version, pending!.affected)}>Remove {them}</Button>
-            <Button variant="primary" onClick={() => (actions.setVersion(pending!.version), setPending(null))}>Keep {them}, left out</Button>
+            <Button variant="danger" onClick={() => switchWithout(pending!.version, pending!.affected)}>Switch and remove {them}</Button>
+            <Button variant="primary" onClick={() => (actions.setVersion(pending!.version), setPending(null))}>Switch and keep {them}</Button>
           </>
         }
       >
@@ -264,8 +305,9 @@ export function VersionStep({ builder, onImport }: { builder: Builder; onImport:
           {pending?.affected.map((m) => <li key={m.projectId} className="font-semibold">{m.title}</li>)}
         </ul>
         <p className="mt-4 text-sm text-muted">
-          Kept mods stay in your inventory but are not installed until you pick a version they support. Back up your world before
-          changing the version of an existing server.
+          {total === 1 || pending?.affected.length === 1 ? "If you keep it, it stays in your inventory, but is not installed until you pick a version it supports." : "If you keep them, they stay in your inventory, but are not installed until you pick a version they support."}
+          {onServer.length > 0 && ` ${nameOf(server!, state)} has ${listNames(onServer)}. ${blocksGone(onServer)}`}
+          {server && " Back up the world before you update the server."}
         </p>
       </Dialog>
     </div>

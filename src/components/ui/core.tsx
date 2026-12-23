@@ -1,10 +1,15 @@
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy, X } from "lucide-react";
 
 export function cx(...classes: (string | false | null | undefined)[]) {
   return classes.filter(Boolean).join(" ");
 }
+
+/** The button under the pointer can change with the first click; the second one of a double click is not for the new one. */
+export const once = (fn: () => void) => (e: MouseEvent) => {
+  if (e.detail < 2) fn();
+};
 
 /* ---------- Button ---------- */
 
@@ -357,7 +362,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       onPointerDown={(e) => {
         pressed.current = e.target === ref.current;
       }}
-      onClick={(e) => pressed.current && e.target === ref.current && onClose()}
+      onClick={(e) => pressed.current && e.target === ref.current && e.detail < 2 && onClose()}
       className={cx(
         "pixel m-auto max-h-[min(88vh,900px)] w-[calc(100vw-1.5rem)] overflow-hidden card p-0 text-ink",
         "backdrop:bg-black/60 backdrop:backdrop-blur-[2px]",
@@ -368,7 +373,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
     >
       {open && (
         // In a very low window everything scrolls together, or the buttons would be out of reach.
-        <div className="flex max-h-[min(88vh,900px)] flex-col [@media(max-height:22rem)]:overflow-y-auto">
+        <div className="flex max-h-[min(88vh,900px)] flex-col [@media(max-height:30rem)]:overflow-y-auto">
           <div className={cx("flex justify-between gap-4 border-b-2 border-line px-5 py-4", description ? "items-start" : "items-center")}>
             <div className="min-w-0">
               <h2 id={titleId} className="display-heading text-xl font-semibold break-words">{title}</h2>
@@ -378,7 +383,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
               <X aria-hidden className="h-5 w-5" />
             </button>
           </div>
-          <div className="overflow-y-auto px-5 py-5 [@media(max-height:22rem)]:shrink-0 [@media(max-height:22rem)]:overflow-visible">{children}</div>
+          <div className="overflow-y-auto px-5 py-5 [@media(max-height:30rem)]:shrink-0 [@media(max-height:30rem)]:overflow-visible">{children}</div>
           {footer && <div className="flex flex-wrap justify-end gap-2 border-t-2 border-line px-5 py-3">{footer}</div>}
         </div>
       )}
@@ -392,6 +397,8 @@ interface ToastItem {
   id: number;
   message: string;
   action?: { label: string; onClick: () => void };
+  /** A new message takes the place of an older one about the same thing, whose button would no longer be true. An empty one only takes it away. */
+  group?: string;
 }
 
 const ToastContext = createContext<(t: Omit<ToastItem, "id">) => void>(() => {});
@@ -414,6 +421,8 @@ function ToastCard({ toast: t, onDone }: { toast: ToastItem; onDone: (id: number
       onPointerLeave={() => setHeld(false)}
       onFocus={() => setHeld(true)}
       onBlur={() => setHeld(false)}
+      // It can lie over what someone wants to tap next.
+      onClick={() => !t.action && onDone(t.id)}
       className="pixel pointer-events-auto flex max-w-md items-center gap-3 border-2 border-line bg-tooltip px-4 py-2.5 text-sm text-ink shadow-lg anim-pop"
     >
       <span className="min-w-0 break-words">{t.message}</span>
@@ -449,7 +458,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
   const show = useCallback((t: Omit<ToastItem, "id">) => {
     const id = nextId.current++;
-    setItems((list) => [...list.slice(-2), { ...t, id }]);
+    setItems((list) => [...list.filter((x) => !t.group || x.group !== t.group).slice(-2), ...(t.message ? [{ ...t, id }] : [])]);
   }, []);
   const done = useCallback((id: number) => setItems((list) => list.filter((x) => x.id !== id)), []);
   const region = (list: ToastItem[]) => (
@@ -503,7 +512,7 @@ export function CopyButton({ text, label = "Copy", onCopied, guard, className }:
           onCopied?.();
           setTimeout(() => setCopied(false), 1600);
         } else {
-          toast({ message: "Copy was blocked by the browser. Select the text and copy it manually." });
+          toast({ message: "Your browser blocked copying. Select the text and copy it yourself." });
         }
       }}
       className={buttonClass("ghost", "sm", cx("min-w-[84px]", className))}
@@ -516,12 +525,13 @@ export function CopyButton({ text, label = "Copy", onCopied, guard, className }:
 
 export function CodeBlock({ code, onCopied, wrap }: { code: string; onCopied?: () => void; /** For text rather than commands. */ wrap?: boolean }) {
   return (
-    <div className="pixel slot flex items-start gap-1">
-      <pre className={cx("min-w-0 flex-1 py-3 pl-4 break-words whitespace-pre-wrap text-ink", wrap ? "font-sans text-sm" : "font-mono text-[13px] leading-relaxed")}>
+    // On phones the button goes below: beside it, "up -d" would break into two lines and be typed wrong elsewhere.
+    <div className="pixel slot flex items-start gap-1 max-sm:flex-wrap">
+      <pre className={cx("min-w-0 flex-1 py-3 pl-4 break-words whitespace-pre-wrap text-ink max-sm:basis-full max-sm:pr-3 max-sm:pb-0", wrap ? "font-sans text-sm" : "font-mono text-[13px] leading-relaxed")}>
         {/* A long command goes on indented, so it does not look like two. */}
         {wrap ? code : code.split("\n").map((line, i) => <span key={i} className="block pl-4 -indent-4">{line}</span>)}
       </pre>
-      <CopyButton text={code} onCopied={onCopied} className="m-1.5 shrink-0" />
+      <CopyButton text={code} onCopied={onCopied} className="m-1.5 shrink-0 max-sm:ml-auto" />
     </div>
   );
 }
@@ -532,7 +542,7 @@ export function Linkify({ text }: { text: string }) {
     <>
       {text.split(/(https?:\/\/[^\s]+|`[^`]+`)/g).map((part, i) =>
         /^https?:\/\//.test(part) ? (
-          <a key={i} href={part} target="_blank" rel="noreferrer" className="break-all text-copper-ink underline underline-offset-2">
+          <a key={i} href={part} target="_blank" rel="noreferrer" className="[overflow-wrap:anywhere] text-copper-ink underline underline-offset-2">
             {part.replace(/^https?:\/\//, "").replace(/\/$/, "")}
           </a>
         ) : /^`.+`$/.test(part) ? (

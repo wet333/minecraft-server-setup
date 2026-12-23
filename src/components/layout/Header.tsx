@@ -99,9 +99,9 @@ export function Header({ builder, onShowGuide, onShare, onImport, onOptions, onR
         </div>
 
         <div className="ml-auto flex items-center gap-1 lg:ml-0">
-          <button type="button" onClick={onShowGuide} title="How to run" className={buttonClass("ghost", "sm", "max-sm:hidden")}>
+          <button type="button" onClick={onShowGuide} title="How to run it" className={buttonClass("ghost", "sm", "max-sm:hidden")}>
             <BookOpen aria-hidden className="h-4 w-4" />
-            <span className="lg:max-xl:sr-only">How to run</span>
+            <span className="lg:max-xl:sr-only">How to run it</span>
           </button>
           <button type="button" onClick={onShare} title="Copy share link" className={buttonClass("ghost", "sm", "max-sm:hidden")}>
             <Link2 aria-hidden className="h-4 w-4" />
@@ -118,14 +118,14 @@ export function Header({ builder, onShowGuide, onShare, onImport, onOptions, onR
           >
             <div className="sm:hidden">
               <button type="button" onClick={run(onShowGuide)} className={buttonClass("ghost", "md", "w-full justify-start text-ink")}>
-                <BookOpen aria-hidden className="h-4 w-4" /> How to run
+                <BookOpen aria-hidden className="h-4 w-4" /> How to run it
               </button>
               <button type="button" onClick={run(onShare)} className={buttonClass("ghost", "md", "w-full justify-start text-ink")}>
                 <Link2 aria-hidden className="h-4 w-4" /> Copy share link
               </button>
             </div>
             <button type="button" onClick={run(onImport)} className={buttonClass("ghost", "md", "w-full justify-start text-ink")}>
-              <FileUp aria-hidden className="h-4 w-4" /> Import compose file…
+              <FileUp aria-hidden className="h-4 w-4" /> Import docker-compose.yml…
             </button>
             <button type="button" onClick={run(onOptions)} className={buttonClass("ghost", "md", "w-full justify-start text-ink")}>
               <Settings aria-hidden className="h-4 w-4" /> Display options…

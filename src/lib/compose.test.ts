@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import {
-  buildCompose, buildEnvironment, dependencyReasons, gpuModsOnServer, javaTagFor, missingDependencies, pinnedProjects, playerMods,
+  buildCompose, buildEnvironment, dependencyReasons, gpuModsOnServer, javaTagFor, missingDependencies, neededToJoin, pinnedProjects, playerMods,
   recommendMemory, vanillaClientsCanJoin,
 } from "./compose";
 import { describeServer } from "./existing";
@@ -133,6 +133,21 @@ describe("playerMods", () => {
     });
     expect(playerMods(s).map((p) => p.slug)).toEqual(["voxy-worldgen", "xaeros-minimap", "voxy", "sodium", "balm"]);
   });
+
+  it("does not count a mod that is not on the server as needed to join", () => {
+    const sodium = mod("sodium", { clientSide: "required", serverSide: "unsupported", requiredDeps: [dep("lib")] });
+    const only = state({ mods: [sodium] });
+    expect(playerMods(only).map((p) => p.slug)).toEqual(["sodium", "lib"]);
+    expect([neededToJoin(only), vanillaClientsCanJoin(only)]).toEqual([[], true]);
+    expect(neededToJoin(state({ mods: [sodium, mod("ores", { clientSide: "required" })] })).map((p) => p.slug)).toEqual(["ores"]);
+  });
+
+  it("leaves out the libraries of a mod that only runs on servers", () => {
+    const s = state({ mods: [mod("rightclickharvest", { clientSide: "unsupported", requiredDeps: [dep("jamlib", { clientSide: "required" })] })] });
+    expect(playerMods(s)).toEqual([]);
+    expect(vanillaClientsCanJoin(s)).toBe(true);
+    expect(pinnedProjects(s).map((p) => p.slug)).toEqual(["rightclickharvest", "jamlib"]);
+  });
 });
 
 describe("side overrides", () => {
@@ -171,6 +186,9 @@ describe("recommendMemory", () => {
     [500, 500, 16],
   ])("%i mods, %i players -> %i GB", (mods, players, gb) => {
     expect(recommendMemory(mods, players).gb).toBe(gb);
+  });
+  it("counts one of each in words", () => {
+    expect(recommendMemory(1, 1).reason).toBe("4 GB suits 1 mod and up to 1 player.");
   });
 });
 

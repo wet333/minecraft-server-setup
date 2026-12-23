@@ -2,7 +2,7 @@
 
 Docker Compose builder for modded Fabric servers. Pick a Minecraft version, add mods from Modrinth, answer a few
 questions and download a ready-to-run kit for the [`itzg/minecraft-server`](https://docker-minecraft-server.readthedocs.io/)
-image, plus a folder of mods your friends paste into Minecraft to join.
+image, plus a folder of mods your friends copy into Minecraft to join.
 
 ## What it does for you
 
@@ -12,8 +12,8 @@ image, plus a folder of mods your friends paste into Minecraft to join.
   `MODRINTH_PROJECTS` with `MODRINTH_DOWNLOAD_DEPENDENCIES=none`. Missing dependencies block the export instead of
   crash-looping the server.
 - **Finds mods fast**: search Modrinth filtered to Fabric and your version, narrow by category (world gen,
-  optimization, magic…), add a server-side performance pack in one click.
-- **Sorts mods by side**: client-only mods stay off the server and go into the players' mods folder; mods players need are
+  optimization, magic…), add popular mods by what they do, or a server-side performance pack, in one click.
+- **Sorts mods by side**: players-only mods stay off the server and go into the players' mods folder; mods players need are
   flagged; Modrinth's side data can be overridden per mod. Mods that friends can join without but want, such as voice
   chat or JEI, go in their folder as recommended.
 - **Exports a kit** (`<name>-server.zip`, or `<name>.zip` when the name already ends in "server"): `docker-compose.yml`, a README with steps for Windows, macOS, Linux and
@@ -74,9 +74,9 @@ Set at build time (e.g. in `.env.production` or your host's build settings):
 | `src/lib/kit.ts`, `guide.ts` | Zip kit, players' mods folder and install steps, README and in-app run guide |
 | `src/lib/sides.ts` | Which mods go on the server, to the players or both |
 | `src/lib/settings.ts` | Summaries, advice and checks for the Server step |
-| `src/lib/composeFile.ts`, `importCompose.ts`, `importMods.ts` | Read an existing compose file and look up its mods |
+| `src/lib/composeFile.ts`, `importCompose.ts`, `importMods.ts` | Read an existing `docker-compose.yml` and look up its mods |
 | `src/lib/editCompose.ts` | Write an imported file back with only the changes made here |
-| `src/lib/existing.ts`, `updates.ts` | Risks for a server that already runs, steps to update it, newer mod builds |
+| `src/lib/existing.ts`, `updates.ts` | Risks for a server that already runs, steps to update it, newer mod versions |
 | `src/lib/share.ts` | Share links |
 | `src/hooks/useBuilder.ts` | App state, mod resolution, validation |
 | `src/components/` | `ui/` atoms, `layout/` chrome, `steps/` one per step, `dialogs/` |

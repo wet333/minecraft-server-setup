@@ -1,7 +1,8 @@
 import { deflateSync, inflateSync, strFromU8, strToU8 } from "fflate";
 import { DEFAULT_SERVER, DEFAULT_STATE, withHost, type BuilderState, type SelectedMod, type SideOverride } from "./state";
 
-// A shared setup carries only what cannot be looked up again; mod versions re-resolve on open.
+// A shared setup carries only what cannot be looked up again; mod versions re-resolve on open. A chat
+// message has room for about 2,000 characters, so every field of a mod counts.
 interface SharedSetup {
   v: 1;
   mc: string;
@@ -10,7 +11,8 @@ interface SharedSetup {
   /** Where the server runs, if the sender said so, and what this page decides. Links from before these existed have neither. */
   host?: BuilderState["host"];
   auto?: (keyof BuilderState["auto"])[];
-  mods: Pick<SelectedMod, "projectId" | "slug" | "title" | "iconUrl" | "clientSide" | "serverSide" | "sideOverride">[];
+  /** `slug` and `iconUrl` are only in older links. */
+  mods: (Pick<SelectedMod, "projectId" | "title" | "clientSide" | "serverSide" | "sideOverride"> & Partial<Pick<SelectedMod, "slug" | "iconUrl">>)[];
 }
 
 const toBase64Url = (bytes: Uint8Array) =>
@@ -36,8 +38,8 @@ export function encodeShare(state: BuilderState): string {
     server: changedSettings(state.server),
     ...(state.host && !state.hostGuessed ? { host: state.host } : {}),
     ...(state.auto.memory || state.auto.storage ? { auto: (["memory", "storage"] as const).filter((key) => state.auto[key]) } : {}),
-    mods: state.mods.map(({ projectId, slug, title, iconUrl, clientSide, serverSide, sideOverride }) => ({
-      projectId, slug, title, iconUrl, clientSide, serverSide, ...(sideOverride ? { sideOverride } : {}),
+    mods: state.mods.map(({ projectId, title, clientSide, serverSide, sideOverride }) => ({
+      projectId, title, clientSide, serverSide, ...(sideOverride ? { sideOverride } : {}),
     })),
   };
   return toBase64Url(deflateSync(strToU8(JSON.stringify(setup)), { level: 9 }));

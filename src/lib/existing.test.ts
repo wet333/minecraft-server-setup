@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { asNewServer, compareVersions, confirmPending, describeServer, handOut, hasRun, isUpdating, kitPrint, needsUpdate, neverRan, replacesServer, riskIssues, stepsToUpdate, tickStep } from "./existing";
+import {
+  asNewServer, compareVersions, confirmPending, describeServer, forFriends, freeName, friendsToTell, handOut, hasRun, isUpdating, kitPrint, needsUpdate, neverRan, onlyForFriends,
+  onlyPlayersChanged, replacesServer, riskIssues, runningMods, serverStays, serverStaysText, stepsToUpdate, tickStep,
+} from "./existing";
 import { backupsPlace } from "./compose";
 import { importCompose } from "./importCompose";
 import { mod, state } from "./fixtures";
-import { hasStarted } from "./guide";
+import { hasStarted, updateMessage } from "./guide";
 import { buildReadme } from "./kit";
-import { DEFAULT_SERVER, DEFAULT_STATE, type BuilderState } from "./state";
+import { DEFAULT_SERVER, DEFAULT_STATE, parseSavedState, type BuilderState } from "./state";
 
 const deployed = (s: BuilderState): BuilderState => ({ ...s, deployed: describeServer(s) });
 const risks = (s: BuilderState) => riskIssues(s).map((i) => [i.tab, i.message]);
@@ -24,9 +27,9 @@ describe("riskIssues", () => {
   });
 
   it("warns when the new file would start with an empty world", () => {
-    expect(risks({ ...server, server: { ...DEFAULT_SERVER, storage: "volume" } })).toEqual([["server", expect.stringContaining("keeps the world in ./data, but this file uses mc-data")]]);
+    expect(risks({ ...server, server: { ...DEFAULT_SERVER, storage: "volume" } })).toEqual([["server", expect.stringContaining("keeps the world in the data folder, but the new file uses a Docker volume")]]);
     const inVolume = deployed(state({ serverName: "Friends", server: { ...DEFAULT_SERVER, storage: "volume" } }));
-    expect(risks({ ...inVolume, serverName: "Other" })).toEqual([["server", expect.stringContaining("Change it back to “friends”")]]);
+    expect(risks({ ...inVolume, serverName: "Other" })).toEqual([["server", expect.stringContaining("Change the name back to “Friends”")]]);
     expect(risks({ ...server, deployed: { ...server.deployed!, imported: true, service: "minecraft", data: null } })).toEqual([["server", expect.stringContaining("docker compose cp minecraft:/data ./data")]]);
   });
 
@@ -37,13 +40,49 @@ describe("riskIssues", () => {
     expect(message("26w05a", "1.21.10")).toMatch(/cannot be opened in the older 1.21.10/);
     expect(message("26w05a", "1.21.11")).toMatch(/cannot be undone/);
     expect(message("26w05a", "1.21.10", [])).toMatch(/check that 1.21.10 is newer/);
-    expect(message("", "1.21.10")).toMatch(/does not fix the Minecraft version/);
+    expect(message("", "1.21.10")).toMatch(/does not set the Minecraft version/);
   });
 
   it("names removed mods, but not those that are being checked or left out", () => {
     expect(risks({ ...server, mods: [mod("lithium")] })).toEqual([["mods", expect.stringMatching(/has waystones, .* If it adds blocks/)]]);
     expect(risks({ ...server, mods: [mod("lithium"), mod("waystones", { sideOverride: "client" })] })).toHaveLength(1);
     expect(risks({ ...server, mods: [mod("lithium", { status: "loading" }), mod("waystones", { status: "incompatible" })] })).toEqual([]);
+  });
+
+  it("knows which removed mods can be put back, and which are only set to another place", () => {
+    const missing = (mods: BuilderState["mods"]) => riskIssues({ ...server, mods })[0].missing;
+    expect(missing([mod("lithium")])).toEqual([{ id: "waystones", title: "waystones", listed: false }]);
+    expect(missing([mod("lithium"), mod("waystones", { sideOverride: "client" })])).toEqual([{ id: "waystones", title: "waystones", listed: true }]);
+  });
+
+  it("offers the setting that brings the world back", () => {
+    const moved = { ...server, server: { ...DEFAULT_SERVER, storage: "volume" as const } };
+    expect(riskIssues(moved)[0].back).toEqual({ storage: "folder" });
+    const inVolume = deployed(state({ serverName: "Friends", server: { ...DEFAULT_SERVER, storage: "volume" } }));
+    expect(riskIssues({ ...inVolume, serverName: "Other" })[0].back).toEqual({ serverName: "Friends" });
+    // Saved before the name was on record.
+    expect(riskIssues({ ...inVolume, serverName: "Other", deployed: { ...inVolume.deployed!, serverName: undefined } })[0].back).toEqual({ serverName: "friends" });
+    // Another place cannot be chosen on the page.
+    expect(riskIssues({ ...moved, deployed: { ...server.deployed!, data: "/srv/mc" } })[0].back).toBeUndefined();
+  });
+
+  it("ends the warning about a name that the file takes from a variable", () => {
+    const { patch, deployed: server } = importCompose("name: ${STACK:-family}\nservices:\n  mc:\n    image: itzg/minecraft-server\n    environment:\n      TYPE: FABRIC\n      VERSION: 1.21.1\n    volumes:\n      - world:/data\nvolumes:\n  world: {}\n");
+    const s = state({ ...patch, deployed: { ...server!, mods: [] } });
+    const back = riskIssues({ ...s, serverName: "Other" })[0].back;
+    expect(back).toEqual({ serverName: "family" });
+    expect(riskIssues({ ...s, serverName: "Other", ...back })).toEqual([]);
+  });
+
+  it("remembers where a mod was put, to add it back there", () => {
+    expect(runningMods({ mods: [mod("modmenu", { sideOverride: "both" }), mod("lithium")] }).map((m) => m.sideOverride)).toEqual(["both", undefined]);
+  });
+
+  it("does not scare people away from a change when nobody said that the server ever ran", () => {
+    const moved = { ...server, server: { ...DEFAULT_SERVER, storage: "volume" as const } };
+    expect(riskIssues(moved)[0].message).toMatch(/^The server from your earlier kit .*If you never started that server, this is fine/);
+    const runs = tickStep(server, "linux:Start the server", true);
+    expect(riskIssues({ ...runs, server: moved.server })[0].message).toMatch(/^Your server keeps .* would start with an empty world\. Change/);
   });
 });
 
@@ -79,10 +118,20 @@ describe("needsUpdate", () => {
     expect([hasRun(never), needsUpdate(never), hasStarted(never.guideDone)]).toEqual([false, false, false]);
   });
 
+  it("does not count a kit that never ran as the one in hand", () => {
+    const moved = { ...given, server: { ...given.server, storage: "volume" as const } };
+    const never = neverRan(moved);
+    expect([never.deployed, never.handed]).toEqual([null, null]);
+    // With the kit for this setup in hand, its first start is next.
+    expect(neverRan(given).handed).toBe(kitPrint(given));
+  });
+
   it("stays with the update until friends know about their new mods", () => {
     const changed = { ...started, mods: [mod("waystones", { clientSide: "required" })] };
     const runs = confirmPending(handOut(changed, changed, true));
     expect([needsUpdate(runs), isUpdating(runs)]).toEqual([false, true]);
+    // Every step but the one for friends is done.
+    expect(stepsToUpdate(runs.deployed!, runs).filter((x) => !runs.guideDone.includes(`update:${x.title}`)).map((x) => x.title)).toEqual(["Send your friends the new mods"]);
     const told = tickStep(runs, "update:Send your friends the new mods", true);
     expect(isUpdating(handOut({ ...told, mods: [] }, { ...told, mods: [] }, true))).toBe(false);
   });
@@ -163,8 +212,12 @@ describe("handing out a file", () => {
     // Files that the next one just continues are dropped.
     const on = { ...waiting, mods: [mod("waystones"), mod("jei")] };
     expect(handOut(on, on).pending!.before).toEqual([]);
-    const moved = { ...waiting, mcVersion: "26.1", server: { ...DEFAULT_SERVER, storage: "volume" as const } };
-    expect(risks(moved)).toContainEqual(["server", expect.stringMatching(/its world is in .\/data, but this file uses mc-data/)]);
+    // Where both files keep the world in the same place, one warning is enough.
+    const volume = { ...DEFAULT_SERVER, storage: "volume" as const };
+    const moved = { ...waiting, mcVersion: "26.1", server: volume };
+    expect(risks(moved).filter(([tab]) => tab === "server")).toHaveLength(1);
+    const elsewhere = { ...moved, pending: { ...waiting.pending!, data: "/srv/mc" } };
+    expect(risks(elsewhere)).toContainEqual(["server", expect.stringMatching(/its world is in the folder \/srv\/mc, but the new file uses a Docker volume/)]);
   });
 
   it("has the commands for players who lose access", () => {
@@ -172,9 +225,11 @@ describe("handing out a file", () => {
     const s = deployed(state({ server: access("Steve, Alex", "Steve, Alex") }));
     const less = { ...s, server: access("steve", "") };
     expect(risks(less)).toEqual([
-      ["server", expect.stringMatching(/allowed players, so Alex stays on it/)],
-      ["server", expect.stringMatching(/operators, so Steve and Alex stay on it/)],
+      ["server", expect.stringMatching(/^Alex can still join after the update, until .*“Take away access”/)],
+      ["server", expect.stringMatching(/^Steve and Alex stay admins after the update/)],
     ]);
+    // A step takes care of it, so there is nothing to review.
+    expect(riskIssues(less).every((i) => i.note)).toBe(true);
     const command = (x: BuilderState) => stepsToUpdate(x.deployed!, x).filter((step) => step.title === "Take away access").map((step) => step.code);
     expect(command(less)).toEqual(["docker compose exec mc rcon-cli whitelist remove Alex\ndocker compose exec mc rcon-cli deop Steve\ndocker compose exec mc rcon-cli deop Alex"]);
     expect(command(handOut(less, less))).toEqual(command(less));
@@ -207,7 +262,7 @@ describe("handing out a file", () => {
     expect(texts(s)).toMatch(/reads the world from there.*opens the same world\./);
     const volume = texts({ ...s, server: { ...s.server, storage: "volume" } });
     expect(volume).toMatch(/does not read that folder/);
-    expect(volume).toMatch(/only if you moved/);
+    expect(volume).toMatch(/starts with an empty world/);
   });
 
   it("sends a risky file for a server made here to the update steps too", () => {
@@ -224,13 +279,36 @@ describe("handing out a file", () => {
   it("does not promise the same world when it is stored elsewhere", () => {
     const s = deployed(state());
     expect(stepsToUpdate(s.deployed!, s).at(-1)!.body).toMatch(/opens the same world\.$/);
-    expect(stepsToUpdate(s.deployed!, { ...s, server: { ...s.server, storage: "volume" } }).at(-1)!.body).toMatch(/only if you moved/);
+    expect(stepsToUpdate(s.deployed!, { ...s, server: { ...s.server, storage: "volume" } }).at(-1)!.body).toMatch(/starts with an empty world/);
   });
 
   it("gives a new server a name of its own, so Docker does not replace the running one", () => {
     const named = (serverName: string) => asNewServer(deployed(state({ serverName })));
     expect(["family", "family-2", "Friends SMP", "Friends SMP 9", ""].map((n) => named(n).serverName)).toEqual(["family-2", "family-3", "Friends SMP 2", "Friends SMP 10", "my-server-2"]);
     expect(named("family")).toMatchObject({ carried: null, deployed: null, pending: null });
+  });
+
+  it("gives a new server a port of its own", () => {
+    const port = (n: number) => asNewServer(deployed(state({ server: { ...DEFAULT_SERVER, port: n } }))).server.port;
+    expect([port(25565), port(65535), port(NaN)]).toEqual([25566, 65535, NaN]);
+  });
+
+  it("remembers the names of servers that left the app", () => {
+    const first = handOut(state({ serverName: "Family" }), state({ serverName: "Family" }));
+    expect(first.names).toEqual(["family"]);
+    expect(handOut(first, first).names).toEqual(["family"]);
+    expect([freeName("Family", first.names), freeName("Other", first.names)]).toEqual(["Family-2", "Other"]);
+    expect(freeName("my-server", ["my-server", "my-server-2"])).toBe("my-server-3");
+    expect(asNewServer({ ...first, names: ["family", "family-2"] }).serverName).toBe("Family-3");
+  });
+
+  it("starts clean when no server ever ran", () => {
+    const s = handOut(state({ auto: { memory: false, storage: true } }), state({ auto: { memory: false, storage: true } }));
+    // The kit in hand is still the one to start.
+    expect(neverRan(s).deployed).not.toBeNull();
+    const nas = neverRan({ ...s, host: "nas", mods: [mod("lithium")] });
+    expect(nas).toMatchObject({ deployed: null, pending: null, names: [], server: { storage: "volume" } });
+    expect(riskIssues(nas)).toEqual([]);
   });
 });
 
@@ -276,6 +354,36 @@ describe("what friends have to change", () => {
     expect(last(withMap(again, "three")).title).toBe("Send your friends the new mods");
   });
 
+  it("is all there is to do when the file for the server stays the same", () => {
+    const runs = tickStep(start(), "linux:Start the server");
+    const two = withMap(runs, "two");
+    expect([onlyPlayersChanged(two), onlyForFriends(two), needsUpdate(two)]).toEqual([true, true, true]);
+    const out = handOut(two, two, true);
+    expect(stepsToUpdate(out.deployed!, out).map((x) => x.title)).toEqual(["Send your friends the new mods"]);
+    expect(buildReadme(two)).toMatch(/## What changes for your friends\n\nYour server stays as it is: only the mods for players changed\.\n\n1\. \*\*Send your friends/);
+    // Said, it stays on the page, and nothing is left to do.
+    const told = tickStep(out, TOLD);
+    expect([onlyForFriends(told), needsUpdate(told), friendsToTell(told)]).toEqual([true, false, undefined]);
+    // They can keep a mod that the setup no longer has.
+    const fewer = { ...runs, mods: [mod("lithium")] };
+    expect([onlyPlayersChanged(fewer), onlyForFriends(fewer), needsUpdate(fewer)]).toEqual([true, false, false]);
+    // Another file for the server needs all the steps, also once its start is ticked.
+    const both = { ...two, server: { ...two.server, pvp: false } };
+    const started = tickStep(handOut(both, both, true), "update:Start the server");
+    expect([onlyForFriends(both), onlyForFriends(started)]).toEqual([false, false]);
+    expect(stepsToUpdate(started.deployed!, started)).toHaveLength(5);
+  });
+
+  it("ticks the steps before the start along with it", () => {
+    const quiet = { ...start(), server: { ...state().server, pvp: false } };
+    const done = tickStep(quiet, "update:Start the server").guideDone;
+    expect(stepsToUpdate(quiet.deployed!, quiet).every((x) => done.includes(`update:${x.title}`))).toBe(true);
+  });
+
+  it("says that mods which fit two versions still need Fabric for the new one", () => {
+    expect(last({ ...start(), mcVersion: "1.21.4" })).toMatchObject({ title: "Tell your friends about the new version", body: "They now join with Minecraft 1.21.4. They need Fabric for that version too, but no new mods." });
+  });
+
   it("adds up the kits that friends did not hear about", () => {
     const two = withMap(start(), "two");
     const more = { ...handOut(two, two, true) };
@@ -301,13 +409,99 @@ describe("what friends have to change", () => {
     expect(last(old).title).toBe("Start the server");
     const voice = state({ mods: [mod("simple-voice-chat")] });
     const before = handOut(voice, voice);
-    expect(last({ ...before, friendsHave: null, deployed: { ...before.deployed!, friends: undefined } }).body).toMatch(/^1 mod .*can still join without mods/);
+    expect(last({ ...before, friendsHave: null, deployed: { ...before.deployed!, friends: undefined } }).body).toMatch(/^1 mod .*can still join without it\. Those who want it need/);
   });
 
   it("tells everyone about the version when mods are only recommended", () => {
     const voice = state({ mods: [mod("simple-voice-chat")] });
     const next = { ...handOut(voice, voice), mcVersion: "1.21.4", mods: [mod("simple-voice-chat", { versionId: "new" })] };
     expect(last(next)).toMatchObject({ title: "Tell your friends about the new version", body: expect.stringMatching(/^They now join with Minecraft 1\.21\.4\. Those who use the recommended mods/) });
+  });
+});
+
+describe("a server through several kits", () => {
+  const map = (versionId = "one") => mod("minimap", { clientSide: "required", serverSide: "unsupported", versionId });
+  const FRIENDS = "Send your friends the new mods";
+  const titles = (s: BuilderState) => stepsToUpdate(s.deployed!, s).map((x) => x.title);
+  const set = (s: BuilderState, over: Partial<BuilderState["server"]>) => ({ ...s, server: { ...s.server, ...over } });
+  const kit = (s: BuilderState) => handOut(s, s, true);
+  const first = (over: Parameters<typeof state>[0] = {}) => kit(state({ mods: [mod("lithium")], ...over }));
+  const running = (over?: Parameters<typeof state>[0]) => tickStep(first(over), "linux:Start the server");
+
+  it("asks whether an earlier file runs until someone says so, also after docker-compose.yml alone", () => {
+    const one = first();
+    expect(one.doubt).toBe(false);
+    // The same kit again is still the first one.
+    expect(kit(one).doubt).toBe(true);
+    expect(handOut(one, one).doubt).toBe(false);
+    const other = set(one, { ops: "Steve" });
+    const alone = handOut(other, other);
+    expect([alone.doubt, parseSavedState(JSON.stringify(alone)).doubt, hasRun(alone)]).toEqual([true, true, false]);
+    expect(neverRan(alone).doubt).toBe(false);
+    expect(parseSavedState(JSON.stringify({ ...one, doubt: undefined })).doubt).toBe(false);
+  });
+
+  it("keeps the ticks and the news for friends when the same kit is downloaded again", () => {
+    const next = set({ ...running(), mods: [mod("lithium"), map()] }, { pvp: false });
+    const done = tickStep(kit(next), "update:Start the server");
+    const again = kit(done);
+    expect(again.guideDone).toEqual(done.guideDone);
+    expect(friendsToTell(again)?.title).toBe(FRIENDS);
+  });
+
+  it("has nothing to update when a mod for players goes away again", () => {
+    const added = tickStep(kit({ ...running(), mods: [mod("lithium"), map()] }), `update:${FRIENDS}`);
+    const back = { ...added, mods: [mod("lithium")] };
+    expect([onlyPlayersChanged(back), needsUpdate(back), onlyForFriends(back), titles(back)]).toEqual([true, false, false, []]);
+    expect(serverStaysText(back)).toBe("Your server stays as it is: only the mods for players changed. Your friends need no new mods.");
+    // The tick for the last kit does not count for another mod.
+    const more = { ...added, mods: [...added.mods, mod("sodium", { clientSide: "required", serverSide: "unsupported" })] };
+    expect([needsUpdate(more), friendsToTell(more)?.title]).toEqual([true, FRIENDS]);
+  });
+
+  it("does not take the first kit for the running one after another file left", () => {
+    const four = running({ server: { ...DEFAULT_SERVER, memory: 4 } });
+    const back = set(kit(set(four, { memory: 6 })), { memory: 4 });
+    expect([needsUpdate(back), needsUpdate(kit(back))]).toEqual([true, true]);
+    expect(buildReadme(back)).toContain("## Update the server you already have");
+    const known = tickStep(kit(back), "update:Start the server");
+    expect(needsUpdate(known)).toBe(false);
+  });
+
+  it("asks for one step when nobody said that the server runs, but its file never changed", () => {
+    const two = kit({ ...first(), mods: [mod("lithium"), map()] });
+    expect([titles(two), serverStays(two), needsUpdate(two)]).toEqual([[FRIENDS], true, false]);
+    const other = kit(set(two, { pvp: false }));
+    expect(titles(other)).toHaveLength(5);
+    // Not when a different one was handed out in between.
+    expect(titles(kit(set(other, { pvp: true })))).toHaveLength(5);
+  });
+
+  it("takes back the steps that were only ticked along with the start", () => {
+    const next = kit(set(running(), { pvp: false }));
+    const slip = tickStep(tickStep(next, "update:Start the server"), "update:Start the server");
+    expect([slip.guideDone.filter((k) => k.startsWith("update:") && k !== "update:handed out"), isUpdating(slip)].flat().join()).not.toMatch(/Back up|Take the old|Replace/);
+    const backup = tickStep(next, "update:Back up the world");
+    expect(tickStep(tickStep(backup, "update:Start the server"), "update:Start the server").guideDone).toContain("update:Back up the world");
+  });
+
+  it("starts with the last file when the ones before it never ran", () => {
+    const moved = kit(set(first(), { storage: "volume" }));
+    expect(moved.pending).not.toBeNull();
+    const started = tickStep(moved, "linux:Start the server");
+    expect([started.pending, needsUpdate(started), riskIssues(started)]).toEqual([null, false, []]);
+    // Its world is on record, also when the setup changed after that kit.
+    const later = tickStep(set(moved, { pvp: false }), "linux:Start the server");
+    expect(riskIssues(set(later, { storage: "folder" }))).toHaveLength(1);
+  });
+
+  it("tells friends that they can join as before when only extras changed", () => {
+    const news = (s: BuilderState) => updateMessage({ ...forFriends(s.deployed!, s), server: "Family", zip: "mods.zip", instructions: "HOW-TO-INSTALL.txt" })!;
+    const extra = { ...running(), mods: [mod("lithium"), map()] };
+    expect(news(extra)).toMatch(/^There are new mods for our Minecraft server "Family"\. You can join as before\. If you use the extra mods:\n\n1\. .*If you played without mods until now, follow HOW-TO-INSTALL\.txt/);
+    const must = { ...running(), mods: [mod("lithium"), mod("ores", { clientSide: "required" })] };
+    expect(news(must)).toMatch(/^I updated our Minecraft server "Family"\. Before you join again:/);
+    expect(stepsToUpdate(must.deployed!, must).at(-1)!.body).toMatch(/Those who played without mods until now need Fabric too/);
   });
 });
 
@@ -393,13 +587,15 @@ describe("rounds of updates", () => {
     expect(last(tickStep(handOut(next, next, true), "nas:Deploy it")).title).toBe("Send your friends the new mods");
   });
 
-  it("starts the ticks over once the server runs the file, and remembers what friends were told", () => {
+  it("keeps the ticks once the server runs the file, until the next one, and remembers what friends were told", () => {
     const s = imported("      VERSION: 1.21.1\n");
     const next = { ...s, mcVersion: "1.21.4", mods: [map("one")] };
     const out = tickStep(handOut(next, next, true), "update:Send your friends the new mods");
     const runs = confirmPending(out);
-    expect(runs.guideDone).toEqual([]);
+    expect(isUpdating(runs)).toBe(true);
     expect(last(runs).title).toBe("Start the server");
+    const other = { ...runs, server: { ...runs.server, pvp: false } };
+    expect(handOut(other, other, true).guideDone).toEqual([]);
   });
 
   it("does not carry a backup over to the next change", () => {

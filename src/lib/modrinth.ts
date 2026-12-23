@@ -75,6 +75,8 @@ export interface VersionFile {
   size: number;
   sha1: string;
   sha512: string;
+  /** The mod it belongs to, for messages about it. */
+  title?: string;
 }
 
 // Loader names Modrinth mixes into `categories`; hidden when showing tags.
@@ -96,7 +98,10 @@ const RETRIES = 3;
 const TIMEOUT = 15_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const noAnswer = () => new ApiError("No answer. Check your internet connection, then try again.", 0);
+/** Two sites answer this page, and only one of them may be down. */
+const siteOf = (url: string) => (/(^|\.)modrinth\.com$/.test(new URL(url).hostname) ? "Modrinth" : "Fabric's version list");
+const noAnswer = (url: string) =>
+  new ApiError(`${siteOf(url)} did not answer. Check your internet connection, or try again in a few minutes.`, 0);
 
 /** `signal` with a time limit. Browsers that cannot join two signals keep the caller's own. */
 function withLimit(signal: AbortSignal | undefined, timeout: number) {
@@ -117,7 +122,7 @@ async function fetchWithRetry(url: string, signal?: AbortSignal, timeout = TIMEO
       const { name } = e as Error;
       if (name === "AbortError") throw e;
       // A timeout already took long, so it gets one more chance and not three.
-      if (attempt >= (name === "TimeoutError" ? 1 : RETRIES)) throw noAnswer();
+      if (attempt >= (name === "TimeoutError" ? 1 : RETRIES)) throw noAnswer(url);
       await sleep(500 * 2 ** attempt);
       continue;
     }
@@ -126,10 +131,10 @@ async function fetchWithRetry(url: string, signal?: AbortSignal, timeout = TIMEO
     if (!retryable || attempt >= RETRIES) {
       throw new ApiError(
         res.status === 429
-          ? "Too many requests. Wait a minute and try again."
+          ? `${siteOf(url)} got too many requests. Wait a minute and try again.`
           : res.status >= 500
-            ? "The service has a problem right now. Try again in a few minutes."
-            : `The request was refused (${res.status}).`,
+            ? `${siteOf(url)} has a problem right now. Try again in a few minutes.`
+            : `${siteOf(url)} refused the request (${res.status}).`,
         res.status,
       );
     }
@@ -142,17 +147,17 @@ async function fetchWithRetry(url: string, signal?: AbortSignal, timeout = TIMEO
 const cache = new Map<string, Promise<unknown>>();
 
 /** The connection can also stop halfway through an answer. */
-const readJson = <T,>(res: Response) =>
+const readJson = <T,>(res: Response, url: string) =>
   res.json().catch((e: Error) => {
-    throw e.name === "AbortError" ? e : noAnswer();
+    throw e.name === "AbortError" ? e : noAnswer(url);
   }) as Promise<T>;
 
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   // Aborted requests must not poison the cache, so only unsignalled calls are cached.
-  if (signal) return readJson<T>(await fetchWithRetry(url, signal));
+  if (signal) return readJson<T>(await fetchWithRetry(url, signal), url);
   const hit = cache.get(url);
   if (hit) return hit as Promise<T>;
-  const pending = fetchWithRetry(url).then((r) => readJson<T>(r));
+  const pending = fetchWithRetry(url).then((r) => readJson<T>(r, url));
   cache.set(url, pending);
   pending.catch(() => cache.delete(url));
   return pending;
@@ -187,7 +192,8 @@ const TAGGED_LIBRARY_BUT_PLAYABLE = ["u6dRKJwZ", "nvQzSEkH"];
 
 export async function searchMods(opts: {
   query: string;
-  mcVersion: string;
+  /** Null finds mods for every version. */
+  mcVersion: string | null;
   hideClientOnly: boolean;
   /** Leave out libraries, which mods pull in by themselves. */
   hideLibraries?: boolean;
@@ -200,7 +206,7 @@ export async function searchMods(opts: {
 }) {
   const facets: string[][] = [
     ["categories:fabric"],
-    [`versions:${opts.mcVersion}`],
+    ...(opts.mcVersion ? [[`versions:${opts.mcVersion}`]] : []),
     ["project_type:mod"],
   ];
   if (opts.hideClientOnly) facets.push(["server_side:required", "server_side:optional"]);
@@ -349,14 +355,15 @@ export async function downloadVersionFiles(
   onProgress?.({ done, total: files.length });
 
   const download = async (f: VersionFile) => {
-    if (!DOWNLOAD_HOSTS.has(new URL(f.url).hostname)) throw new ApiError(`${f.filename} is not hosted on Modrinth's CDN.`, 0);
+    const name = f.title ?? f.filename;
+    if (!DOWNLOAD_HOSTS.has(new URL(f.url).hostname)) throw new ApiError(`${f.filename} is not stored on Modrinth, so it cannot go in the zip. Remove the mod that uses it.`, 0);
     try {
       // The limit also covers the file itself, at 20 KB per second.
       return new Uint8Array(await (await fetchWithRetry(f.url, undefined, 60_000 + Math.round((f.size || 0) / 20))).arrayBuffer());
     } catch (e) {
-      if (!(e instanceof ApiError)) throw noAnswer();
+      if (!(e instanceof ApiError)) throw noAnswer(f.url);
       if (e.status >= 400 && e.status < 500 && e.status !== 429)
-        throw new ApiError(`${f.filename} is no longer on Modrinth (${e.status}). Check for updates, or remove the mod that uses it.`, e.status);
+        throw new ApiError(`The file of ${name} is no longer on Modrinth. Use “Check for updates” in your inventory to get another version, or remove ${name}.`, e.status);
       throw e;
     }
   };
@@ -364,7 +371,7 @@ export async function downloadVersionFiles(
     try {
       for (let f = queue.shift(); f; f = queue.shift()) {
         const data = await download(f);
-        if ((await sha1Hex(data)) !== f.sha1) throw new ApiError(`${f.filename} did not match its checksum. Try again.`, 0);
+        if ((await sha1Hex(data)) !== f.sha1) throw new ApiError(`The download of ${f.title ?? f.filename} arrived damaged. Try again.`, 0);
         if (stopped) return;
         // Two mods shipping the same file name would overwrite each other.
         out.set(out.has(f.filename) ? `${f.versionId}-${f.filename}` : f.filename, data);
@@ -422,6 +429,12 @@ export async function resolveDependencies(rootIds: string[], mcVersion: string, 
   }
   return [...resolved.values()];
 }
+
+/** "0.4 MB", "33 MB" */
+export const formatSize = (bytes: number) => {
+  const mb = bytes / 2 ** 20;
+  return `${mb < 10 ? Math.max(mb, 0.1).toFixed(1) : Math.round(mb)} MB`;
+};
 
 export function formatCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;

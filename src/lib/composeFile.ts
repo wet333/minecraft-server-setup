@@ -200,16 +200,24 @@ export function worldOf(file: ComposeFile): World {
   };
 }
 
+/** What is wrong with a file that cannot be read, and what to do. The parser may notice a mistake some lines later. */
+function mistake({ code, linePos }: { code: string; linePos?: [{ line: number }, ...unknown[]] }) {
+  const line = linePos?.[0].line;
+  if (code === "TAB_AS_INDENT" && line) return `Line ${line} starts with a tab. Use spaces at the start of the lines.`;
+  return `The file has a mistake${line ? ` near line ${line}` : ""}. Copy the whole docker-compose.yml again, with the spaces at the start of each line.`;
+}
+
 /** Opens a compose file. Throws with a readable reason when it is not one. */
 export function openCompose(text: string): ComposeFile {
+  if (/^\s*(sudo\s+)?docker\s+(container\s+)?run\b/.test(text)) throw new Error("This is a docker run command. Only docker-compose.yml files can be imported.");
   // "failsafe" reads every value as the text in the file: seeds keep all their digits and 1.20 stays 1.20.
   const doc = parseDocument(text, { schema: "failsafe", merge: true });
-  if (doc.errors.length) throw new Error(doc.errors[0].message);
+  if (doc.errors.length) throw new Error(mistake(doc.errors[0]));
   const content = doc.toJS() as unknown;
   const top = isObject(content) ? content : {};
   const services = Object.fromEntries(Object.entries(isObject(top.services) ? top.services : {}).filter(([, s]) => isObject(s))) as Record<string, ComposeService>;
   const names = Object.keys(services);
-  if (!names.length) throw new Error("No services found in this file.");
+  if (!names.length) throw new Error("No server was found in this text. Paste the whole docker-compose.yml, with the spaces at the start of each line.");
   const uses = (image: string) => names.filter((n) => new RegExp(`(^|/)${image}(?![\\w-])`).test(String(services[n].image ?? "")));
   const servers = uses("itzg/minecraft-server");
   const serviceName = servers[0] ?? names[0];

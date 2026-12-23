@@ -4,6 +4,7 @@ import { escapeValue, words } from "./composeFile";
 import { editCompose, keptSource, writtenBefore } from "./editCompose";
 import { goodForPlayers, placement } from "./sides";
 import { type BuilderState, type SelectedMod, VANILLA_DEFAULTS, toProjectName } from "./state";
+import { plural } from "./text";
 
 const IMAGE = "itzg/minecraft-server";
 export const BACKUP_IMAGE = "itzg/mc-backup";
@@ -56,7 +57,7 @@ const resolved = (state: BuilderState) => state.mods.filter((m) => m.status === 
 /** Whether the server installs the mod: Modrinth's side data unless the user overrode it. */
 export const installsOnServer = (m: SelectedMod) => placement(m.clientSide, m.serverSide, m.sideOverride).server;
 
-/** Whether every player must install the mod to join. */
+/** Whether the mod runs in the players' game. Only with one that is on the server too do they need it to join (`neededToJoin`). */
 export const neededByPlayers = (m: SelectedMod) => placement(m.clientSide, m.serverSide, m.sideOverride).players;
 
 const pin = (p: { id: string; slug: string; title: string; versionId: string; versionNumber: string | null; published?: string | null }): PinnedProject => ({
@@ -91,16 +92,17 @@ export function pinnedProjects(state: BuilderState): PinnedProject[] {
 }
 
 /**
- * What every player must install to join: mods the client needs and their dependencies,
- * plus libraries of server mods that the client requires on their own. `recommended` adds the mods
- * they can join without but want, such as voice chat: what goes in their folder.
+ * What runs in the players' game: mods the client needs and their dependencies, plus libraries of
+ * server mods that the client requires on their own. Those of a mod that does not run in the players'
+ * game stay on the server with it. `recommended` adds the mods they can join without but want, such
+ * as voice chat: what goes in their folder.
  */
 export function playerMods(state: BuilderState, recommended = false): PinnedProject[] {
   const mods = resolved(state);
   const wanted = (m: SelectedMod) => neededByPlayers(m) || (recommended && goodForPlayers({ ...m, id: m.projectId }));
   const out = collect(mods.filter(wanted));
   const ids = new Set(out.map((p) => p.projectId));
-  for (const m of mods.filter((x) => installsOnServer(x) && !wanted(x) && !x.sideOverride)) {
+  for (const m of mods.filter((x) => installsOnServer(x) && !wanted(x) && !x.sideOverride && x.clientSide !== "unsupported")) {
     for (const d of m.requiredDeps) {
       if (d.versionId && d.clientSide === "required" && !ids.has(d.id)) {
         ids.add(d.id);
@@ -147,8 +149,11 @@ export function extraPorts(state: BuilderState): { port: string; label: string }
 /** The side of a port mapping that players and routers see: "24454:24454/udp" -> "24454/udp". */
 export const hostPort = (mapping: string) => mapping.replace(/:[^/]*/, "");
 
+/** What players cannot join without. A mod that is not on the server is not missed there. */
+export const neededToJoin = (state: BuilderState) => playerMods({ ...state, mods: state.mods.filter(installsOnServer) });
+
 /** True when nothing has to be installed on the players' side. */
-export const vanillaClientsCanJoin = (state: BuilderState) => playerMods(state).length === 0;
+export const vanillaClientsCanJoin = (state: BuilderState) => neededToJoin(state).length === 0;
 
 /**
  * Image tag with the Java version Mojang requires for a game version, so a restart never
@@ -339,6 +344,5 @@ export function recommendMemory(serverModCount: number, maxPlayers: number): { g
   const base = serverModCount === 0 ? 2 : serverModCount <= 20 ? 4 : serverModCount <= 60 ? 6 : 8;
   const extra = Math.max(0, Math.ceil((maxPlayers - 10) / 10));
   const gb = Math.min(Math.max(base + extra, 3), 16);
-  const mods = serverModCount === 0 ? "no mods" : `${serverModCount} mod${serverModCount === 1 ? "" : "s"}`;
-  return { gb, reason: `${gb} GB suits ${mods} and up to ${maxPlayers} players.` };
+  return { gb, reason: `${gb} GB suits ${serverModCount === 0 ? "no mods" : plural(serverModCount, "mod")} and up to ${plural(maxPlayers, "player")}.` };
 }

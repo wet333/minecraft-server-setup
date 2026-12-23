@@ -1,15 +1,16 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Check, Download, ExternalLink, Gauge, Heart, Loader2, Plus, RefreshCw, Search, Server, UserCheck, Users, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Check, Download, ExternalLink, Gauge, Heart, Layers, Loader2, Plus, RefreshCw, Search, Server, UserCheck, Users, X } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
 import { PERFORMANCE_PACK } from "../../lib/content";
-import { LOADER_CATEGORIES, formatCount, searchMods, splitByBuild, type ProjectSummary, type SearchHit, type SortIndex } from "../../lib/modrinth";
+import { LOADER_CATEGORIES, fetchFabricGameVersionsOf, formatCount, searchMods, splitByBuild, type ProjectSummary, type SearchHit, type SortIndex } from "../../lib/modrinth";
 import { PLACEMENT_TEXT, kindOf, type PlacementKind } from "../../lib/sides";
 import { listNames } from "../../lib/text";
-import { Badge, Button, Segmented, Select, buttonClass, cx, useToast } from "../ui/core";
+import { Badge, Button, Segmented, Select, buttonClass, cx, once, useToast } from "../ui/core";
 import { ModIcon, Slot } from "../ui/slot";
 import { CategoryFilter, categoryLabel } from "./CategoryFilter";
-import { IssueNotice } from "./IssueList";
-import { StepHeader } from "./VersionStep";
+import { IssueNotice, useIssueActions } from "./IssueList";
+import { Starters } from "./Starters";
+import { StepHeader, goToVersions } from "./VersionStep";
 
 const PAGE = 20;
 
@@ -55,12 +56,10 @@ export const forgetSearch = () => {
   kept = NO_SEARCH;
 };
 
-/** The button under the pointer changes with the first click; the second one of a double click is not for the new one. */
-const once = (fn: () => void) => (e: MouseEvent) => {
-  if (e.detail < 2) fn();
-};
+const notReady = (names: string[], version: string) => `${listNames(names)} ${names.length === 1 ? "does" : "do"} not support ${version}.`;
 
-const notReady = (names: string[], version: string) => `${listNames(names)} ${names.length === 1 ? "has" : "have"} no build for ${version} yet.`;
+/** "Xaero's Minimap" is also found as "xaeros minimap". */
+const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
   builder: Builder;
@@ -85,6 +84,7 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [packBusy, setPackBusy] = useState(false);
+  const [packFailed, setPackFailed] = useState(false);
   /** Which mods of the performance pack have a build for this version; null until known. */
   const [pack, setPack] = useState<{ version: string; fits: ProjectSummary[]; without: ProjectSummary[] } | null>(null);
 
@@ -98,12 +98,16 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
     if (!state.mcVersion) return;
     let current = true;
     splitByBuild(PERFORMANCE_PACK, state.mcVersion)
-      .then((r) => current && setPack({ version: state.mcVersion, ...r }))
+      .then((r) => {
+        if (!current) return;
+        setPack({ version: state.mcVersion, ...r });
+        setPackFailed(false);
+      })
       .catch(() => {});
     return () => {
       current = false;
     };
-  }, [state.mcVersion]);
+  }, [state.mcVersion, attempt]);
 
   // Someone who types a name wants that mod, wherever it runs; the filters are for browsing.
   const searching = debounced.trim() !== "";
@@ -139,6 +143,29 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
     return () => ctrl.abort();
   }, [debounced, order, hideClientOnly, hideLibraries, categories, offset, state.mcVersion, attempt]);
 
+  // Whoever types a name wants that mod. When it exists, but not for this version, say so: the
+  // results only show other mods, and it would look as if there was no such mod.
+  const [elsewhere, setElsewhere] = useState<{ title: string; newest?: string } | null>(null);
+  const { versions } = builder;
+  useEffect(() => {
+    setElsewhere(null);
+    const name = plain(debounced);
+    if (loading || error || offset > 0 || name.length < 3 || !state.mcVersion || hits.some((h) => plain(h.title).includes(name))) return;
+    const ctrl = new AbortController();
+    const look = async () => {
+      const all = await searchMods({ query: debounced, mcVersion: null, hideClientOnly: false, sort: "relevance", offset: 0, limit: 5, signal: ctrl.signal });
+      const hit = all.hits.find((h) => plain(h.title).includes(name));
+      if (!hit) return;
+      const supported = await fetchFabricGameVersionsOf(hit.project_id);
+      // It can also be hidden by a category.
+      if (ctrl.signal.aborted || supported.has(state.mcVersion)) return;
+      setElsewhere({ title: hit.title, newest: versions?.find((v) => v.stable && supported.has(v.version))?.version });
+    };
+    // Only extra help; the search itself has worked.
+    look().catch(() => {});
+    return () => ctrl.abort();
+  }, [debounced, loading, error, offset, hits, state.mcVersion, versions]);
+
   // "Show more" goes away or moves down, so the keyboard goes on at the first new mod.
   const list = useRef<HTMLUListElement>(null);
   const showFrom = useRef<number | null>(null);
@@ -150,7 +177,6 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
     if (from === null || (document.activeElement !== document.body && document.activeElement !== moreButton.current)) return;
     list.current?.querySelectorAll<HTMLElement>("h3")[from]?.focus({ preventScroll: true });
   }, [hits]);
-  const [packFailed, setPackFailed] = useState(false);
   const packDone = useRef<HTMLParagraphElement>(null);
   const packButton = useRef<HTMLButtonElement>(null);
   /** For buttons that go away. Not the search field, where a phone would open its keyboard over the results. */
@@ -181,9 +207,9 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
       splitByBuild(PERFORMANCE_PACK, version).then((r) => setPack({ version, ...r })).catch(() => {});
       const left = without.length ? ` ${notReady(without, state.mcVersion)}` : "";
       toast({ message: (added ? `Added ${added} performance mod${added === 1 ? "" : "s"}.` : "Nothing to add.") + left });
-    } catch {
+    } catch (e) {
       setPackFailed(true);
-      toast({ message: "Could not reach Modrinth. Try again in a moment." });
+      toast({ message: `Nothing was added. ${(e as Error).message}` });
     } finally {
       setPackBusy(false);
       if (focused) setTimeout(() => packDone.current?.focus(), 50);
@@ -208,12 +234,8 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
                 : ""}`;
 
   const issues = builder.issues.filter((i) => i.tab === "mods" && !i.pending);
-  const issueActions = {
-    onOpenMod,
-    // The buttons go away with the problem.
-    onRemoveMod: (id: string, title: string) => (onRemove(id, title), focusStatus()),
-    onRetry: (ids: string[]) => (ids.forEach(actions.retryMod), focusStatus()),
-  };
+  const issueActions = useIssueActions({ builder, onOpenMod, onRemove, goOn: focusStatus });
+  const chooseVersion = () => goToVersions(actions.goTo);
   const failure = noVersion ? (
     <div role="alert" className="pixel mb-4 flex flex-wrap items-center gap-3 bg-redstone-soft p-4 text-redstone">
       <span className="min-w-0 flex-1 basis-56">The Minecraft versions did not load, so mods cannot be searched. {builder.versionsError}</span>
@@ -221,7 +243,7 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
     </div>
   ) : error && (
     <div role="alert" className="pixel mb-4 flex flex-wrap items-center gap-3 bg-redstone-soft p-4 text-redstone">
-      <span className="min-w-0 flex-1 basis-56">Could not search Modrinth. {error}</span>
+      <span className="min-w-0 flex-1 basis-56">The search did not work. {error}</span>
       <Button
         size="sm"
         onClick={() => {
@@ -243,10 +265,11 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
 
       {state.deployed && state.mods.length > 0 && (
         <p className="mb-4 text-sm text-muted">
-          Your mods stay at the versions {state.deployed.imported ? "your server has" : "you downloaded"}.{" "}
+          Mod versions never change by themselves.{" "}
           <button type="button" className={buttonClass("link", "sm", "text-sm")} onClick={onCheckUpdates}>Check for updates</button>
         </p>
       )}
+      {builder.unseen.length > 0 && <p className="mb-4 text-sm text-muted">What comes from {listNames(builder.unseen)} in your file is not listed here.</p>}
 
       <div className="pixel z-20 card p-3 backdrop-blur sm:p-4 lg:sticky lg:top-[calc(var(--header-h)+8px)]">
         <div className="relative">
@@ -256,15 +279,22 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
             id="mod-search"
             type="search"
             autoComplete="off"
-            placeholder={state.mcVersion ? `Search Fabric mods for ${state.mcVersion}` : "Search Fabric mods"}
+            enterKeyHint="search"
+            placeholder="Search Fabric mods"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // The results are there already, but behind the keyboard of a phone.
+              if (e.key !== "Enter" || !matchMedia("(pointer: coarse)").matches) return;
+              e.currentTarget.blur();
+              statusLine.current?.scrollIntoView({ block: "start" });
+            }}
             className="pixel h-12 w-full border-2 border-field bg-raised pr-3 pl-11 text-[17px] text-ink placeholder:text-faint hover:border-muted focus:border-copper-line focus:outline-none"
           />
         </div>
         <div className="mt-3">
           {searching ? (
-            <p className="flex min-h-13 items-center sm:min-h-10 text-sm text-muted">Searching every mod, also the ones that only run in the players' game.</p>
+            <p className="flex min-h-10 items-center text-sm text-muted max-sm:hidden">Searching all mods, also players-only ones.</p>
           ) : (
             <div className="sm:w-80">
               <span id="scope-label" className="sr-only">Which mods to show</span>
@@ -274,8 +304,8 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
                 value={scope}
                 onChange={setScope}
                 options={[
-                  { value: "server", label: "Runs on server", hint: "Hide mods that only work in the players' game" },
-                  { value: "all", label: "Everything", hint: "Include client-only mods; they go in the players' mods folder" },
+                  { value: "server", label: "Server mods", hint: "Mods that run on the server; some of them players need too" },
+                  { value: "all", label: "All mods", hint: "Also show players-only mods; they go in the players folder" },
                 ]}
               />
             </div>
@@ -301,16 +331,25 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
 
       {(noVersion || offset === 0) && failure}
 
+      <div role="status">
+        {elsewhere && (
+          <div className="pixel mb-4 flex flex-wrap items-center gap-3 bg-gold-soft px-3 py-2 text-sm">
+            <p className="min-w-48 flex-1">{elsewhere.title} does not support {state.mcVersion}.{elsewhere.newest && ` The newest version it supports is ${elsewhere.newest}.`}</p>
+            <Button size="sm" onClick={chooseVersion}><Layers aria-hidden className="h-4 w-4" /> Choose another version</Button>
+          </div>
+        )}
+      </div>
+
       {!filtering && state.mcVersion && (
         // On phones the button goes next to the name, so that the first mod is on the first screen.
-        <div className="pixel mb-4 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-2 border-dashed border-line p-3 sm:flex sm:gap-3 sm:p-4 lg:[&_button]:scroll-mt-48">
+        <div className="pixel mb-3 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-2 border-dashed border-line p-3 sm:flex sm:gap-3 sm:px-4 lg:[&_button]:scroll-mt-48">
           <Slot size="lg" className="max-sm:hidden" aria-hidden><Gauge className="h-6 w-6 text-copper-ink" /></Slot>
           <div className="contents sm:block sm:flex-1">
             <p className="font-semibold">Performance pack</p>
             <p className="text-sm text-muted max-sm:order-3 max-sm:col-span-2">
-              {packNow && !packNow.fits.length ? "" : <>{packNames}: a faster server<span className="max-sm:hidden">, and players still join with plain Minecraft</span>. </>}
+              {packNow && !packNow.fits.length ? "" : <>{packNames}: a faster server<span className="max-sm:hidden">, and players do not need {packSlugs.length === 1 ? "it" : "them"}</span>. </>}
               {!!packNow?.without.length && <span className={cx(packNow.fits.length > 0 && "max-sm:hidden")}>{notReady(packNow.without.map((p) => p.title), state.mcVersion)}</span>}
-              {packFailed && packMissing > 0 && <span className="text-redstone"> Could not reach Modrinth. Try again.</span>}
+              {packFailed && packMissing > 0 && <span className="text-redstone"> Modrinth did not answer. Try again.</span>}
             </p>
           </div>
           {packNow && !packNow.fits.length ? null : packMissing === 0 ? (
@@ -323,6 +362,7 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
           )}
         </div>
       )}
+      {!filtering && state.mcVersion && <Starters builder={builder} attempt={attempt} />}
 
       {firstLoad && (
         <ul aria-busy="true" aria-label="Loading results" className="grid grid-cols-1 gap-2 @4xl:grid-cols-2">
@@ -337,22 +377,27 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
 
       {!loading && !error && !noVersion && total === 0 && (
         <div className="pixel card p-5">
-          <p className="font-semibold">{status}</p>
+          <p className="font-semibold">What you can try</p>
           <ul className="mt-2 list-inside list-disc text-sm text-muted">
             {debounced.trim() && <li>Check the spelling, or try a shorter word.</li>}
             {categories.length > 0 && (
               <li>
-                {categories.length > 1 ? "Mods must match every category you pick." : "The category may be too narrow."}{" "}
+                {categories.length > 1 ? "Only mods that are in every category you picked are shown." : "The mod may be in another category."}{" "}
                 <button type="button" className={buttonClass("link")} onClick={() => (setCategories([]), focusStatus())}>Clear categories</button>
               </li>
             )}
             {hideClientOnly && (
               <li>
-                It may be a client-only mod.{" "}
-                <button type="button" className={buttonClass("link")} onClick={() => (setScope("all"), focusStatus())}>Show everything</button>
+                It may be a players-only mod.{" "}
+                <button type="button" className={buttonClass("link")} onClick={() => (setScope("all"), focusStatus())}>Show all mods</button>
               </li>
             )}
-            <li>The mod may not support Fabric {state.mcVersion} yet. Try another version in step 1.</li>
+            {!elsewhere && (
+              <li>
+                The mod may not support Minecraft {state.mcVersion}.{" "}
+                <button type="button" className={buttonClass("link")} onClick={chooseVersion}>Choose another version</button>
+              </li>
+            )}
           </ul>
         </div>
       )}
@@ -384,8 +429,8 @@ export function ModsStep({ builder, onOpenMod, onRemove, onCheckUpdates }: {
                 <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] text-faint">
                   <PlacementBadge kind={kind} />
                   <span className="inline-flex items-center gap-1"><Download aria-hidden className="h-3.5 w-3.5" />{formatCount(hit.downloads)}<span className="sr-only"> downloads</span></span>
-                  <span className="inline-flex items-center gap-1"><Heart aria-hidden className="h-3.5 w-3.5" />{formatCount(hit.follows)}<span className="sr-only"> follows</span></span>
-                  {tags.map((t) => <span key={t} className="capitalize">{t}</span>)}
+                  <span className="inline-flex items-center gap-1 max-sm:hidden"><Heart aria-hidden className="h-3.5 w-3.5" />{formatCount(hit.follows)}<span className="sr-only"> follows</span></span>
+                  {tags.map((t) => <span key={t} className="max-sm:hidden">{categoryLabel(t)}</span>)}
                   <a
                     href={`https://modrinth.com/mod/${hit.slug}`}
                     target="_blank"

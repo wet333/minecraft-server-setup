@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, Loader2, RefreshCw } from "lucide-react";
 import type { Builder } from "../../hooks/useBuilder";
+import { buildCompose } from "../../lib/compose";
 import { listNames, plural } from "../../lib/text";
 import { LOADER, checkUpdates, planUpdates, playersNeedNewMods, type UpdateCheck, type UpdateRow } from "../../lib/updates";
 import { Button, Dialog, cx } from "../ui/core";
@@ -44,6 +45,7 @@ export function UpdatesDialog({ open, onClose, builder, onUpdated }: {
   /** What the user ticked or unticked; the rest follows the defaults below. */
   const [ticks, setTicks] = useState<Map<string, boolean>>(new Map());
   const run = useRef(0);
+  const status = useRef<HTMLDivElement>(null);
   const current = useRef(state);
   current.current = state;
 
@@ -61,11 +63,20 @@ export function UpdatesDialog({ open, onClose, builder, onUpdated }: {
     else run.current++;
   }, [open, start]);
 
+  /** The button goes away with what went wrong. */
+  const retry = () => {
+    start();
+    status.current?.focus();
+  };
+
   const plan = check && planUpdates(state, check, ticks);
   const rows = plan?.mods ?? [];
   const libraryRows = plan?.libraries ?? [];
   const anything = rows.length > 0 || libraryRows.length > 0;
   const amount = [...rows, ...libraryRows].filter((r) => r.on).length;
+  const failed = [...new Set(check?.failed)];
+  /** Not one answer, so there is nothing to say about the versions. */
+  const silent = !!check && !anything && failed.length > 0 && state.mods.length > 0 && state.mods.every((m) => failed.includes(m.title));
 
   const toggle = (id: string, on: boolean) => setTicks((t) => new Map(t).set(id, on));
   const apply = () => {
@@ -73,7 +84,11 @@ export function UpdatesDialog({ open, onClose, builder, onUpdated }: {
     const names = [...rows, ...libraryRows].filter((r) => r.on).map((r) => (r.id === LOADER ? "the Fabric loader" : r.title));
     const undo = actions.update(check, plan.chosen, plan.loader);
     onClose();
-    onUpdated(`Updated ${names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : listNames(names)}.`, undo);
+    const what = names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : listNames(names);
+    const next = buildCompose(plan.after) === buildCompose(state)
+      ? "This changes nothing on your server: your friends get it with the new zip from the Export step."
+      : "Your server gets this with the new file from the Export step.";
+    onUpdated(state.deployed ? `Updated ${what} in this setup. ${next}` : `Updated ${what}.`, undo);
   };
 
   return (
@@ -81,19 +96,19 @@ export function UpdatesDialog({ open, onClose, builder, onUpdated }: {
       open={open}
       onClose={onClose}
       title="Check for updates"
-      description={`Newest builds for Minecraft ${state.mcVersion}.`}
+      description={`Newest versions for Minecraft ${state.mcVersion}.`}
       footer={
         anything ? (
           <>
             <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <Button variant="primary" onClick={apply} disabled={amount === 0}>Update {amount || ""}</Button>
+            <Button variant="primary" onClick={apply} disabled={amount === 0}>Update selected{amount > 0 && ` (${amount})`}</Button>
           </>
         ) : (
           <Button variant={check ? "primary" : "ghost"} onClick={onClose}>{check ? "Done" : "Cancel"}</Button>
         )
       }
     >
-      <div role="status">
+      <div ref={status} role="status" tabIndex={-1} className="focus:outline-none">
         {!check && !error && <p className="flex items-center gap-2 text-muted"><Loader2 aria-hidden className="h-4 w-4 animate-spin" /> Asking Modrinth…</p>}
         {check && !anything && !check.failed.length && (
           <p className="flex items-center gap-2">
@@ -102,16 +117,16 @@ export function UpdatesDialog({ open, onClose, builder, onUpdated }: {
         )}
         {anything && <p className="sr-only">{plural(rows.length + libraryRows.length, "update")} found.</p>}
       </div>
-      {error && (
+      {(error || silent) && (
         <div role="alert" className="pixel flex flex-wrap items-center gap-3 bg-redstone-soft p-3 text-sm text-redstone">
           Modrinth did not answer, so nothing was checked.
-          <Button size="sm" onClick={start}><RefreshCw aria-hidden className="h-4 w-4" /> Try again</Button>
+          <Button size="sm" onClick={retry}><RefreshCw aria-hidden className="h-4 w-4" /> Try again</Button>
         </div>
       )}
-      {!!check?.failed.length && (
+      {failed.length > 0 && !silent && (
         <div role="alert" className="pixel mt-3 flex flex-wrap items-center gap-3 bg-gold-soft p-3 text-sm first:mt-0">
-          <span className="min-w-0 flex-1">Could not check {listNames([...new Set(check.failed)])}.{!anything && " Nothing else to update."}</span>
-          <Button size="sm" onClick={start}><RefreshCw aria-hidden className="h-4 w-4" /> Try again</Button>
+          <span className="min-w-0 flex-1">Could not check {listNames(failed)}.{!anything && " Everything else is up to date."}</span>
+          <Button size="sm" onClick={retry}><RefreshCw aria-hidden className="h-4 w-4" /> Try again</Button>
         </div>
       )}
       {anything && (
@@ -127,7 +142,7 @@ export function UpdatesDialog({ open, onClose, builder, onUpdated }: {
           )}
           <p className="text-sm text-muted">
             Back up the world before you update a server that people play on.
-            {plan && playersNeedNewMods(state, plan.after) && " Your friends need the new mods folder too."}
+            {plan && playersNeedNewMods(state, plan.after) && " Your friends need the new players folder too."}
           </p>
         </div>
       )}

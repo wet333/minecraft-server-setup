@@ -127,7 +127,7 @@ export function applyUpdates(state: BuilderState, check: UpdateCheck, chosen: Se
   };
   return {
     ...state,
-    loaderVersion: loader && check.loader ? check.loader : state.loaderVersion,
+    ...(loader && check.loader ? { loaderVersion: check.loader, loaders: { ...state.loaders, [state.mcVersion]: check.loader } } : {}),
     mods: state.mods.map((m) => {
       const next: SelectedMod = dated({ ...m, ...patches.get(m.projectId) });
       const deps = new Map(next.requiredDeps.map((d) => [d.id, dated(d)]));

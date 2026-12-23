@@ -76,7 +76,7 @@ describe("importMods", () => {
     expect((await load(["lithium:lithOLD0"])).mods[0].versionId).toBe("lithOLD0");
     const loose = await load(["lithium:lithOLD0"], false);
     expect(loose.mods[0].versionId).toBe("lithNEW0");
-    expect(loose.warnings[0]).toMatch(/does not fit Minecraft 1.21.1/);
+    expect(loose.warnings[0]).toMatch(/does not support Minecraft 1.21.1/);
   });
 
   it("takes a beta for a mod that follows betas", async () => {
@@ -88,8 +88,8 @@ describe("importMods", () => {
     const { warnings } = await load(["gone:abc", "lithium:deleted1", "waystones"]);
     expect(warnings).toEqual([
       expect.stringMatching(/^gone is not on Modrinth/),
-      expect.stringMatching(/^lithium has a new version/),
-      expect.stringMatching(/^waystones had no fixed version/),
+      expect.stringMatching(/^lithium now uses another version/),
+      expect.stringMatching(/^Your file does not say which version of waystones/),
       expect.stringMatching(/^balm was added/),
     ]);
   });

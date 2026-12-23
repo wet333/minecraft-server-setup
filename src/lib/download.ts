@@ -102,14 +102,19 @@ export async function saveGeneratedFile(
 
 export type Os = "windows" | "mac" | "linux";
 
+const touchFirst = () => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+
 /** The system of this device, if it is one that can run the server; null on phones and tablets. */
 export function detectOs(
   device: Pick<Navigator, "userAgent" | "maxTouchPoints"> & { userAgentData?: { platform?: string } } = navigator,
+  /** Whether a finger is the main way to point. A laptop with a touch screen still has its touchpad. */
+  coarse = touchFirst(),
 ): Os | null {
   const platform = `${device.userAgentData?.platform ?? ""} ${device.userAgent}`;
   if (/android|iphone|ipad|ipod|cros|chrome ?os|mobile/i.test(platform)) return null;
   if (/windows|win32|win64/i.test(platform)) return "windows";
   // An iPad says it is a Mac, but no Mac has a touch screen.
   if (/mac/i.test(platform)) return device.maxTouchPoints > 1 ? null : "mac";
-  return /linux|x11/i.test(platform) ? "linux" : null;
+  // A large Android tablet asks for the pages of a computer, and says it is Linux.
+  return /linux|x11/i.test(platform) && !coarse ? "linux" : null;
 }

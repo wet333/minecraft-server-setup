@@ -5,9 +5,9 @@ import { APP_NAME, CONTACT_EMAIL, ISSUES_URL, REPO_URL } from "../../lib/brand";
 import { LEGAL_NOTICE, MODRINTH_URL, STEPS } from "../../lib/content";
 import { plural } from "../../lib/text";
 import { busyProps, type Busy } from "../steps/ExportStep";
-import { buttonClass, cx, useClearPreviewOn } from "../ui/core";
+import { buttonClass, cx, once, useClearPreviewOn } from "../ui/core";
 import { ModIcon, Slot } from "../ui/slot";
-import { modStatusText, slotBadge, type PanelTab } from "./InventoryPanel";
+import { isChecking, modStatusText, slotBadge, type PanelTab } from "./InventoryPanel";
 
 export function Footer() {
   return (
@@ -15,7 +15,7 @@ export function Footer() {
     <footer className="mt-16 border-t-2 border-line pb-28">
       <div className="mx-auto flex max-w-[1320px] flex-col gap-3 px-4 pt-6 text-sm text-faint sm:px-6">
         <p className="text-muted">
-          {APP_NAME} runs entirely in your browser: no account, no tracking. Mod data comes from{" "}
+          {APP_NAME} runs entirely in your browser: no account, no tracking. It saves your setup in this browser as you go. Mod data comes from{" "}
           <a className="text-copper-ink underline underline-offset-2" href={MODRINTH_URL} target="_blank" rel="noreferrer">Modrinth</a>.
         </p>
         <p>{LEGAL_NOTICE}</p>
@@ -39,7 +39,7 @@ export function StepNav({ builder }: { builder: Builder }) {
   return (
     <div className="mt-10 border-t-2 border-line pt-6">
       <button type="button" onClick={() => builder.actions.goTo(prev.id)} className={buttonClass("ghost")}>
-        <ArrowLeft aria-hidden className="h-4 w-4" /> {prev.label}
+        <ArrowLeft aria-hidden className="h-4 w-4" /> Back: {prev.label}
       </button>
     </div>
   );
@@ -53,7 +53,7 @@ const PLACES = { wide: 9, medium: 5 };
 
 /**
  * Fixed bar at the bottom of every screen, like the game's hotbar: your mods at a glance,
- * the inventory and compose file on demand, and the way forward.
+ * the inventory and docker-compose.yml on demand, and the way forward.
  */
 export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, onShowGuide }: {
   builder: Builder;
@@ -64,7 +64,7 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
   onPanel: (tab: PanelTab | null) => void;
   onOpenMod: (id: string) => void;
 }) {
-  const { state, actions, kit, vanillaOk } = builder;
+  const { state, actions, kit, vanillaOk, unseen } = builder;
   useClearPreviewOn(state.tab);
   const wide = useMediaQuery("(min-width: 64rem)");
   const medium = useMediaQuery("(min-width: 40rem)");
@@ -76,8 +76,11 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
   const hidden = state.mods.length - shown.length;
   const unchecked = state.mods.filter((m) => m.status === "error").length;
   const leftOut = state.mods.filter((m) => m.status === "incompatible").length;
+  const checking = isChecking(state.mods);
   /** One that could not be checked blocks the kit, so it goes first. */
   const trouble = unchecked ? { text: `${unchecked} not checked`, tone: "text-redstone" } : leftOut ? { text: `${leftOut} left out`, tone: "text-gold" } : null;
+  // Nothing is known about mods without an answer from Modrinth, or that only the imported file names.
+  const players = !vanillaOk ? "Players need mods too" : unchecked ? null : checking ? "Checking your mods…" : unseen.length ? "Some mods not checked" : "Players need no mods";
   const index = STEPS.findIndex((s) => s.id === state.tab);
   const next = STEPS[index + 1];
   const toggle = (tab: PanelTab) => onPanel(panel === tab ? null : tab);
@@ -130,10 +133,10 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
               {plural(state.mods.length, "mod")}{trouble && <span className={cx("max-md:hidden", trouble.tone)}>, {trouble.text}</span>}
             </span>
             {trouble && <span className={cx("block truncate text-xs md:hidden", trouble.tone)}>{trouble.text}</span>}
-            <span className={cx("items-center gap-1 truncate text-xs max-md:sr-only md:flex", vanillaOk ? "text-emerald" : "text-teal")}>
-              {vanillaOk ? <UserCheck aria-hidden className="h-3.5 w-3.5" /> : <Users aria-hidden className="h-3.5 w-3.5" />}
-              {vanillaOk ? "Plain Minecraft can join" : "Players need mods too"}
-            </span>
+            {players && <span className={cx("items-center gap-1 truncate text-xs max-md:sr-only md:flex", !vanillaOk ? "text-teal" : unseen.length || checking ? "text-muted" : "text-emerald")}>
+              {vanillaOk && !unseen.length && !checking ? <UserCheck aria-hidden className="h-3.5 w-3.5" /> : <Users aria-hidden className="h-3.5 w-3.5" />}
+              {players}
+            </span>}
           </span>
         </button>
 
@@ -149,15 +152,15 @@ export function Dock({ builder, panel, busy, onPanel, onOpenMod, onDownloadKit, 
             <span className="sr-only lg:not-sr-only lg:font-mono lg:text-sm">docker-compose.yml</span>
           </button>
           {next && (
-            <button type="button" onClick={() => actions.goTo(next.id)} className={buttonClass("primary", "md", "ml-1")}>
-              <span className="hidden sm:inline">Next:</span> {next.label} <ArrowRight aria-hidden className="h-4 w-4" />
+            <button type="button" onClick={once(() => actions.goTo(next.id))} className={buttonClass("primary", "md", "ml-1")}>
+              Next: {next.label} <ArrowRight aria-hidden className="h-4 w-4" />
             </button>
           )}
           {/* On wide screens the kit card has this button, next to the EULA. */}
           {!next && !wide && (kit === "current" ? (
-            <button type="button" onClick={onShowGuide} className={buttonClass("primary", "md", "ml-1")}><BookOpen aria-hidden className="h-4 w-4" /> Show the steps</button>
+            <button type="button" onClick={once(onShowGuide)} className={buttonClass("primary", "md", "ml-1")}><BookOpen aria-hidden className="h-4 w-4" /> Show me the steps</button>
           ) : (
-            <button type="button" onClick={onDownloadKit} {...busyProps(busy, "kit")} className={buttonClass("primary", "md", "ml-1")}>
+            <button type="button" onClick={once(onDownloadKit)} {...busyProps(busy, "kit")} className={buttonClass("primary", "md", "ml-1")}>
               {busy?.kind === "kit" ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" /> : <FileArchive aria-hidden className="h-4 w-4" />}
               <span aria-live="polite">{busy?.kind === "kit" ? busy.label.replace("Downloading mods", "Mods") : "Download kit"}</span>
             </button>

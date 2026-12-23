@@ -1,5 +1,6 @@
-// What the step bar says about each step, and whether the compose file may leave the app.
+// What the step bar says about each step, and whether docker-compose.yml may leave the app.
 import type { Issue } from "../hooks/useBuilder";
+import { otherModSources } from "./importCompose";
 import type { BuilderState, TabId } from "./state";
 import { plural } from "./text";
 
@@ -11,7 +12,7 @@ export interface StepStatus {
   tone: StepTone;
 }
 
-const count = (issues: Issue[], level: Issue["level"]) => issues.filter((i) => i.level === level && !i.pending).length;
+const count = (issues: Issue[], level: Issue["level"]) => issues.filter((i) => i.level === level && !i.pending && !i.note).length;
 
 /** Problems first, then the plain summary of the step. Export looks at the whole setup. */
 export function stepStatus(state: BuilderState, issues: Issue[], id: TabId): StepStatus {
@@ -26,9 +27,9 @@ export function stepStatus(state: BuilderState, issues: Issue[], id: TabId): Ste
     case "version":
       return { text: state.mcVersion, tone: null };
     case "mods":
-      return { text: state.mods.length === 0 ? "None yet" : plural(state.mods.length, "mod"), tone: null };
+      return { text: state.mods.length === 0 ? (otherModSources(state.carried?.source).length ? "None listed" : "None yet") : plural(state.mods.length, "mod"), tone: null };
     case "server":
-      return { text: `${state.server.memory} GB · :${state.server.port}`, tone: null };
+      return { text: `${state.server.memory} GB memory`, tone: null };
     case "export":
       return { text: "Ready", tone: null };
   }
@@ -38,7 +39,7 @@ export function stepStatus(state: BuilderState, issues: Issue[], id: TabId): Ste
 export type ExportBlock = "issues" | "pending" | "eula" | null;
 
 /**
- * Why the compose file cannot be handed out yet. Every way out of the app (kit, single file, copy)
+ * Why docker-compose.yml cannot be handed out yet. Every way out of the app (kit, single file, copy)
  * asks this, because a file with problems or without the EULA gives a server that does not start.
  */
 export function exportBlock(state: BuilderState, issues: Issue[]): ExportBlock {

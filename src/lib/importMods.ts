@@ -19,7 +19,7 @@ const verb = (names: string[], one: string, many: string) => `${listNames(names)
 
 /**
  * Looks up the mods of an imported file and keeps the exact builds it names, because the server may
- * be running them. `exact` is false when the file did not fix a Minecraft version: its builds are
+ * be running them. `exact` is false when the file did not set a Minecraft version: its builds are
  * then only kept if they fit `mcVersion`.
  */
 export async function importMods(refs: ModRef[], mcVersion: string, exact: boolean): Promise<ImportedMods> {
@@ -76,14 +76,14 @@ export async function importMods(refs: ModRef[], mcVersion: string, exact: boole
   const added = [...new Set(picked.flatMap((m) => m.requiredDeps.filter((d) => d.versionId && !known.has(d.id)).map((d) => d.title)))];
 
   const warnings: string[] = [];
-  if (missing.length) warnings.push(`${verb(missing, "is", "are")} not on Modrinth, so ${missing.length === 1 ? "it was" : "they were"} left out.`);
+  if (missing.length) warnings.push(`${verb(missing, "is", "are")} not on Modrinth, so ${missing.length === 1 ? "it is" : "they are"} not in this setup.`);
   if (changed.length)
     warnings.push(
       exact
-        ? `${verb(changed, "has", "have")} a new version: the one in your file is not on Modrinth any more.`
-        : `${verb(changed, "has", "have")} a new version: the one in your file does not fit Minecraft ${mcVersion}.`,
+        ? `${verb(changed, "now uses", "now use")} another version: the one in your file is not on Modrinth any more.`
+        : `${verb(changed, "now uses", "now use")} another version: the one in your file does not support Minecraft ${mcVersion}.`,
     );
-  if (unpinned.length) warnings.push(`${verb(unpinned, "had", "had")} no fixed version in your file. The newest one for ${mcVersion} is fixed from now on.`);
+  if (unpinned.length) warnings.push(`Your file does not say which version of ${listNames(unpinned)} to use. This page chose the newest for ${mcVersion} and keeps it.`);
   if (added.length) warnings.push(`${verb(added, "was", "were")} added because your mods need ${added.length === 1 ? "it" : "them"}.`);
   return { mods: picked, libraries: mods.length - picked.length, warnings };
 }
